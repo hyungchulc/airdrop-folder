@@ -17,7 +17,7 @@ set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 
-VERSION="0.1.0"
+VERSION="0.1.1"
 PROGRAM="airdrop-folder"
 DOWNLOADS="$HOME/Downloads"
 ICLOUD_DRIVE="$HOME/Library/Mobile Documents/com~apple~CloudDocs"
@@ -30,6 +30,7 @@ DRY_RUN=0
 ASSUME_YES=0
 MOVE=0
 IGNORE_ACTIONS=0
+ASKING=0   # run without a command: the folder is asked for, and so is the move
 WANTED=""  # the folder as it was named
 TARGET=""  # its real path, links followed
 SELF_ID="" # this script's own file: it may lie in Downloads itself
@@ -81,17 +82,23 @@ lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 # What a file or folder is, whatever it is called: its disk and its number on that disk.
 id_of() { stat -f '%d:%i' "$1" 2>/dev/null; }
 
-confirm() {
+# Ask a yes-or-no question and read the answer. Anything but a yes is a no.
+answers_yes() {
   local answer=""
-  if [ "$ASSUME_YES" -eq 1 ]; then
-    return 0
-  fi
   printf '%s [y/N] ' "$1"
   IFS= read -r answer || answer=""
   case "$answer" in
     y | Y | yes | Yes | YES) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+# The question before anything is changed, which --yes answers.
+confirm() {
+  if [ "$ASSUME_YES" -eq 1 ]; then
+    return 0
+  fi
+  answers_yes "$1"
 }
 
 # An absolute path without "." and ".." parts, read by its text.
@@ -184,6 +191,14 @@ is_spelled_within() { # is_spelled_within PATH FOLDER
     "$(lower "$2")/"*) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+# Is a folder, by its real path, in iCloud Drive?
+in_icloud_drive() {
+  local drive=""
+  [ -d "$ICLOUD_DRIVE" ] || return 1
+  drive=$(real_path "$ICLOUD_DRIVE") || return 1
+  is_spelled_within "$1" "$drive"
 }
 
 # The name the original folder is kept under: free, and not where the new folder is or will be.
@@ -534,15 +549,34 @@ cmd_set() {
     exit 1
   fi
 
-  # The plan.
+  if [ "$kind" = "folder" ]; then
+    original=$(original_name)
+  fi
+
+  # Asked for the folder, a person has not been told about --move, so that is asked as well.
+  # Not when Downloads is known to hold nothing.
+  if [ "$ASKING" -eq 1 ] && [ "$MOVE" -eq 0 ] && [ "$kind" = "folder" ] && ! holds_nothing "$DOWNLOADS"; then
+    say "What is in your Downloads folder now can stay behind, kept as $(short "$original"),"
+    say "or come along into the new folder. Nothing in the new folder is replaced."
+    if in_icloud_drive "$TARGET"; then
+      say "In iCloud Drive it is uploaded and counts against your iCloud storage."
+    fi
+    if answers_yes "Move it into the new folder as well?"; then
+      MOVE=1
+    fi
+    say ""
+  fi
+
+  # The plan, in the order the steps are taken.
   say "AirDrop files, and everything else that is saved into Downloads, will arrive in:"
   say "  $(short "$TARGET")"
   say ""
   if [ ! -d "$TARGET" ]; then
     say "  - create the folder $(short "$TARGET")"
   fi
-  if [ "$kind" = "folder" ]; then
-    original=$(original_name)
+  if [ "$kind" = "folder" ] && [ "$MOVE" -eq 1 ]; then
+    say "  - rename $(short "$DOWNLOADS") to $(short "$original")"
+  elif [ "$kind" = "folder" ]; then
     say "  - rename $(short "$DOWNLOADS") to $(short "$original") (what is in it stays in it)"
   elif [ "$kind" = "link" ]; then
     say "  - $(short "$DOWNLOADS") is a link already; point it at the new folder"
@@ -551,10 +585,10 @@ cmd_set() {
   if [ -n "$leftover" ]; then
     say "  - remove the empty $(short "$leftover") that an earlier change left"
   fi
-  if [ "$MOVE" -eq 1 ]; then
-    say "  - move what is in Downloads now into the new folder (nothing there is replaced)"
-  fi
   say "  - restart the sharing service, so that AirDrop notices"
+  if [ "$MOVE" -eq 1 ]; then
+    say "  - move what is in $(short "$original") into the new folder (nothing there is replaced)"
+  fi
   say ""
   if [ "$(disk_of "$TARGET")" != "$(disk_of "$HOME")" ]; then
     say "Note: that folder is on another disk. While the disk is not connected, AirDrop and"
@@ -637,14 +671,16 @@ cmd_set() {
   fi
   say "$(short "$DOWNLOADS") now leads to $(short "$TARGET")."
 
+  # The sharing service first: AirDrop looks the folder up when it starts, so from here on a
+  # received file arrives in the new folder, however long the move takes and even if it is cut short.
+  restart_sharing
+
   if [ "$MOVE" -eq 1 ] && [ -d "$original" ]; then
     if move_contents "$original" "$TARGET"; then
       write_state "$TARGET" "" "$acl" || true
       original=""
     fi
   fi
-
-  restart_sharing
 
   say ""
   say "Done. Send yourself a file by AirDrop to see it arrive in $(short "$TARGET")."
@@ -853,6 +889,7 @@ cmd_ask() {
       ;;
   esac
   say ""
+  ASKING=1
   cmd_set
 }
 

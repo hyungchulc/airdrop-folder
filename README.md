@@ -35,7 +35,8 @@ chmod +x airdrop-folder
 ```
 
 Without arguments it asks which folder you want: iCloud Drive's Downloads, or any folder you type or
-drag into the window. Or name the folder yourself:
+drag into the window. When your Downloads folder has files in it, it also asks whether to move them
+into the new folder. Or name the folder yourself:
 
 ```bash
 ./airdrop-folder set icloud               # iCloud Drive > Downloads
@@ -77,6 +78,8 @@ A few things follow from that:
 1. Renames `~/Downloads` to `~/Downloads (original)`. Its files stay in it.
 2. Makes `~/Downloads` a symbolic link to the folder you chose.
 3. Restarts the sharing service of your account (`sharingd`). AirDrop and Handoff pause for a moment.
+4. Only with `--move`: moves what `Downloads (original)` holds into the new folder. This comes last,
+   so a file that arrives while a long move is running already goes to the new folder.
 
 `restore` removes the link, renames `Downloads (original)` back and restarts the sharing service
 again. Files that arrived in the meantime stay in the folder you had chosen. After `--move` there may

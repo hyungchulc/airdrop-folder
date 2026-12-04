@@ -48,6 +48,22 @@ tool_in() { # tool_in FOLDER TOOL-PATH ARGUMENT…
   STATUS=$?
 }
 
+# Run the tool without a command, as a person who is asked, with the answers typed one per line.
+ask() { # ask ANSWER… [-- ARGUMENT…]
+  local answers=""
+  while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+    answers="$answers$1
+"
+    shift
+  done
+  if [ "$#" -gt 0 ]; then
+    shift
+  fi
+  OUTPUT=$(printf '%s' "$answers" | HOME="$HOME_DIR" AIRDROP_FOLDER_SKIP_RESTART=1 AIRDROP_FOLDER_ASK=1 \
+    AIRDROP_FOLDER_ACTIONS_ARCHIVE=/dev/null /bin/bash "$TOOL" "$@" 2>&1)
+  STATUS=$?
+}
+
 # Run some of the tool's own functions in the made-up home.
 # shellcheck disable=SC1090  # the tool is read in from a path that is only known here
 functions() { # functions 'TARGET=…; place_link'
@@ -73,6 +89,13 @@ check() { # check "what should hold" command…
 }
 
 says() { printf '%s' "$OUTPUT" | grep -q -F -- "$1"; }
+# Does it say one thing and, on a later line, another?
+says_in_order() { # says_in_order FIRST SECOND
+  printf '%s\n' "$OUTPUT" | FIRST="$1" SECOND="$2" awk '
+    !first && index($0, ENVIRON["FIRST"]) { first = NR; next }
+    first && index($0, ENVIRON["SECOND"]) { found = 1 }
+    END { exit found ? 0 : 1 }'
+}
 is_link_to() { [ -L "$1" ] && [ "$(readlink "$1")" = "$2" ]; }
 is_folder() { [ -d "$1" ] && [ ! -L "$1" ]; }
 is_file() { [ -f "$1" ]; }
@@ -144,6 +167,11 @@ check "a dry run leaves Downloads a folder" is_folder "$HOME_DIR/Downloads"
 check "a dry run creates nothing" missing "$ROOT/target-dry"
 check "a dry run says what it would do" says "create the folder"
 check "a dry run writes no notes" missing "$HOME_DIR/Library"
+check "the plan says the files stay in the original" says "what is in it stays in it"
+tool set "$ROOT/target-dry" --dry-run --move
+check "the plan with a move lists it after the restart, as it is done" says_in_order "restart the sharing service" "move what is in"
+check "and does not say the files stay in the original" fails says "what is in it stays in it"
+check "a dry run with a move leaves the files" holds "$HOME_DIR/Downloads/one.txt" one
 
 new_home no
 tool set "$ROOT/target-no"
@@ -221,6 +249,9 @@ mkdir -p "$ROOT/target-moveall"
 tool set "$ROOT/target-moveall" --yes --move
 check "move brings over everything" holds "$ROOT/target-moveall/one.txt" one
 check "an emptied original is removed" missing "$HOME_DIR/Downloads (original)"
+# AirDrop looks the folder up when the sharing service starts: a file received during a long move
+# must already find the new folder.
+check "the sharing service is restarted before the files are moved" says_in_order "Sharing service left running" "Moved 2 item(s)"
 tool restore --yes
 check "restore after a full move gives an empty folder" is_folder "$HOME_DIR/Downloads"
 check "and the files stay where they were moved" holds "$ROOT/target-moveall/two.txt" two
@@ -443,23 +474,74 @@ ARCHIVE=""
 
 # ---- asking, and words it does not know -----------------------------------------------------------
 
+# The answers, in the order of the questions: which folder (1, 2 or q), the folder for 2, whether
+# to move what Downloads holds (asked only when it holds something), and whether to go on.
+
 new_home ask
 mkdir -p "$ROOT/target ask"
-OUTPUT=$(printf '2\n%s\ny\n' "$ROOT/target\\ ask" | HOME="$HOME_DIR" AIRDROP_FOLDER_SKIP_RESTART=1 AIRDROP_FOLDER_ASK=1 \
-  AIRDROP_FOLDER_ACTIONS_ARCHIVE=/dev/null /bin/bash "$TOOL" 2>&1)
-STATUS=$?
+ask 2 "$ROOT/target\\ ask" n y
 check "asked, a dragged path with an escaped space is understood" is_link_to "$HOME_DIR/Downloads" "$ROOT/target ask"
+check "asked, it also asks about what Downloads holds" says "Move it into the new folder as well?"
+check "and a no leaves the files in the original" holds "$HOME_DIR/Downloads (original)/one.txt" one
+check "and says nothing of iCloud for a folder elsewhere" fails says "iCloud storage"
 
 new_home askspace
 mkdir -p "$ROOT/ends in space "
-OUTPUT=$(printf '2\n%s \ny\n' "$ROOT/ends\\ in\\ space\\ " | HOME="$HOME_DIR" AIRDROP_FOLDER_SKIP_RESTART=1 AIRDROP_FOLDER_ASK=1 \
-  AIRDROP_FOLDER_ACTIONS_ARCHIVE=/dev/null /bin/bash "$TOOL" 2>&1)
-STATUS=$?
+ask 2 "$ROOT/ends\\ in\\ space\\  " n y
 check "asked, a dragged name that ends in a space keeps it" is_link_to "$HOME_DIR/Downloads" "$ROOT/ends in space "
 
+new_home askmove
+mkdir -p "$ROOT/target-askmove"
+ask 2 "$ROOT/target-askmove" y y
+check "asked, a yes to the move makes the link" is_link_to "$HOME_DIR/Downloads" "$ROOT/target-askmove"
+check "and brings the files over" holds "$ROOT/target-askmove/one.txt" one
+check "and the plan names the move" says "move what is in"
+check "and the emptied original is removed" missing "$HOME_DIR/Downloads (original)"
+
+new_home asksilent
+mkdir -p "$ROOT/target-asksilent"
+ask 2 "$ROOT/target-asksilent"
+check "asked, no answer to the questions changes nothing" is_folder "$HOME_DIR/Downloads"
+check "and the files stay" holds "$HOME_DIR/Downloads/two.txt" two
+
+new_home askempty
+rm "$HOME_DIR/Downloads/one.txt" "$HOME_DIR/Downloads/two.txt"
+: >"$HOME_DIR/Downloads/.localized"
+mkdir -p "$ROOT/target-askempty"
+ask 2 "$ROOT/target-askempty" y
+check "asked with an empty Downloads, there is nothing to ask about a move" fails says "Move it into the new folder as well?"
+check "and the link is made" is_link_to "$HOME_DIR/Downloads" "$ROOT/target-askempty"
+
+new_home askflag
+mkdir -p "$ROOT/target-askflag"
+ask 2 "$ROOT/target-askflag" y -- --move
+check "asked with --move given, the move is not asked again" fails says "Move it into the new folder as well?"
+check "and the files are moved" holds "$ROOT/target-askflag/two.txt" two
+
+new_home askyes
+mkdir -p "$ROOT/target-askyes"
+ask 2 "$ROOT/target-askyes" n -- --yes
+check "asked with --yes, the move is still a question" says "Move it into the new folder as well?"
+check "and its no is kept" holds "$HOME_DIR/Downloads (original)/one.txt" one
+check "and nothing else is asked" fails says "Go on?"
+check "and the link is made" is_link_to "$HOME_DIR/Downloads" "$ROOT/target-askyes"
+
+new_home asklink
+mkdir -p "$ROOT/target-asklink" "$ROOT/target-asklink2"
+tool set "$ROOT/target-asklink" --yes
+ask 2 "$ROOT/target-asklink2" y
+check "asked when Downloads is a link already, a move is not offered" fails says "Move it into the new folder as well?"
+check "and the link takes the new folder" is_link_to "$HOME_DIR/Downloads" "$ROOT/target-asklink2"
+
+new_home askicloud
+mkdir -p "$HOME_DIR/Library/Mobile Documents/com~apple~CloudDocs"
+ask 1 y y
+check "asked for iCloud Drive, the folder is made there" is_link_to "$HOME_DIR/Downloads" "$HOME_DIR/Library/Mobile Documents/com~apple~CloudDocs/Downloads"
+check "and the move question says what iCloud does with the files" says "iCloud storage"
+check "and the files are moved there" holds "$HOME_DIR/Library/Mobile Documents/com~apple~CloudDocs/Downloads/one.txt" one
+
 new_home quit
-OUTPUT=$(printf 'q\n' | HOME="$HOME_DIR" AIRDROP_FOLDER_SKIP_RESTART=1 AIRDROP_FOLDER_ASK=1 /bin/bash "$TOOL" 2>&1)
-STATUS=$?
+ask q
 check "asked, q changes nothing" is_folder "$HOME_DIR/Downloads"
 
 new_home usage
