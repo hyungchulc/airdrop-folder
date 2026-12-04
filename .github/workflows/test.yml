@@ -1,0 +1,41 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the tests (made-up home folders)
+        run: bash tests/run.sh
+      # The machine is thrown away after the run, so its real home folder can stand in for a
+      # person's: the standard Downloads folder with its access-control entry, set and restored.
+      - name: Set and restore this machine's own Downloads folder
+        run: |
+          sw_vers
+          csrutil status || true
+          /bin/ls -lde ~/Downloads || mkdir ~/Downloads
+          ./airdrop-folder status
+          ./airdrop-folder set "$RUNNER_TEMP/inbox" --yes
+          test -L ~/Downloads
+          echo hello > ~/Downloads/hello.txt
+          test -f "$RUNNER_TEMP/inbox/hello.txt"
+          ./airdrop-folder status
+          ./airdrop-folder restore --yes
+          test -d ~/Downloads
+          test ! -L ~/Downloads
+          /bin/ls -lde ~/Downloads
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck -s bash airdrop-folder tests/run.sh

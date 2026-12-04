@@ -1,0 +1,944 @@
+#!/bin/bash
+#
+# airdrop-folder: choose the folder AirDrop saves into on macOS.
+#
+# macOS has no setting for this. AirDrop asks the system for your Downloads folder and saves
+# there, but it follows a link. This script makes ~/Downloads a link to the folder you choose,
+# keeps the original folder, restarts the sharing service so that it notices, and can undo it all.
+#
+# It changes no system file, needs no sudo, leaves System Integrity Protection alone and
+# installs nothing that keeps running.
+#
+# https://github.com/hyungchulc/airdrop-folder (MIT License)
+
+set -u
+
+# The system's own tools, whatever else is installed: this script speaks their dialect.
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+
+VERSION="0.1.0"
+PROGRAM="airdrop-folder"
+DOWNLOADS="$HOME/Downloads"
+ICLOUD_DRIVE="$HOME/Library/Mobile Documents/com~apple~CloudDocs"
+STATE_DIR="$HOME/Library/Application Support/airdrop-folder"
+STATE_FILE="$STATE_DIR/state"
+# macOS protects the standard folders of a home folder from deletion with this entry.
+STOCK_ACL="group:everyone deny delete"
+
+DRY_RUN=0
+ASSUME_YES=0
+MOVE=0
+IGNORE_ACTIONS=0
+WANTED=""  # the folder as it was named
+TARGET=""  # its real path, links followed
+SELF_ID="" # this script's own file: it may lie in Downloads itself
+CWD_ID=""  # the folder the terminal is in: it may be Downloads itself
+
+say() { printf '%s\n' "$*"; }
+warn() { printf '%s\n' "$*" >&2; }
+die() {
+  warn "$PROGRAM: $*"
+  exit 1
+}
+
+usage() {
+  cat <<EOF
+$PROGRAM $VERSION: choose the folder AirDrop saves into.
+
+  $PROGRAM                      ask which folder, then set it
+  $PROGRAM set FOLDER           save AirDrop files (and downloads) in FOLDER
+  $PROGRAM set icloud           the same, for iCloud Drive > Downloads
+  $PROGRAM status               where files go now, and whether AirDrop has noticed
+  $PROGRAM restart              restart the sharing service only
+  $PROGRAM restore              make ~/Downloads the ordinary folder again
+
+Options for set and restore:
+  --dry-run                  show what would happen and change nothing
+  --yes                      do not ask before changing
+Options for set:
+  --move                     also move what is in Downloads now into FOLDER;
+                             nothing in FOLDER is replaced
+  --ignore-folder-actions    go on although a Folder Action is attached to Downloads
+
+How it works: ~/Downloads becomes a link to FOLDER, so everything that saves into Downloads,
+AirDrop included, arrives in FOLDER. Your original folder is kept as "Downloads (original)".
+EOF
+}
+
+# A path with the home folder written as ~, for messages.
+# shellcheck disable=SC2088  # the ~ is text here, not something to expand
+short() {
+  case "$1" in
+    "$HOME") printf '~' ;;
+    "$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+# What a file or folder is, whatever it is called: its disk and its number on that disk.
+id_of() { stat -f '%d:%i' "$1" 2>/dev/null; }
+
+confirm() {
+  local answer=""
+  if [ "$ASSUME_YES" -eq 1 ]; then
+    return 0
+  fi
+  printf '%s [y/N] ' "$1"
+  IFS= read -r answer || answer=""
+  case "$answer" in
+    y | Y | yes | Yes | YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# An absolute path without "." and ".." parts, read by its text.
+plain_path() {
+  local rest="${1#/}" part="" out=""
+  while [ -n "$rest" ]; do
+    part="${rest%%/*}"
+    if [ "$part" = "$rest" ]; then
+      rest=""
+    else
+      rest="${rest#*/}"
+    fi
+    case "$part" in
+      "" | ".") ;;
+      "..") out="${out%/*}" ;;
+      *) out="$out/$part" ;;
+    esac
+  done
+  printf '%s' "${out:-/}"
+}
+
+# An absolute path for what was given: a leading ~ and a relative path are filled in.
+# shellcheck disable=SC2088  # a ~ that arrives inside quotes is matched as text
+absolute_path() {
+  local path="$1"
+  case "$path" in
+    "~") path="$HOME" ;;
+    "~/"*) path="$HOME/${path#"~/"}" ;;
+  esac
+  case "$path" in
+    /*) ;;
+    *) path="$PWD/$path" ;;
+  esac
+  plain_path "$path"
+}
+
+# What a person typed or dragged into the window: spaces around it, quotes, backslashes before
+# spaces. A space that a backslash protects belongs to the name, also at the end.
+typed_path() {
+  local path=""
+  path=$(printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/\([^\\]\)[[:space:]]*$/\1/')
+  case "$path" in
+    \'*\')
+      path="${path#\'}"
+      path="${path%\'}"
+      ;;
+    \"*\")
+      path="${path#\"}"
+      path="${path%\"}"
+      ;;
+    *) path=$(printf '%s' "$path" | sed 's/\\\(.\)/\1/g') ;;
+  esac
+  printf '%s' "$path"
+}
+
+# The real path of a folder: links followed, and spelled as the disk spells it. A folder that
+# does not exist yet gets the real path of the nearest folder above it that does, with the rest
+# appended.
+real_path() {
+  local path="$1" rest="" base=""
+  while [ ! -d "$path" ]; do
+    rest="/$(basename "$path")$rest"
+    path=$(dirname "$path")
+  done
+  base=$(cd "$path" 2>/dev/null && /bin/pwd -P) || return 1
+  if [ "$base" = "/" ] && [ -n "$rest" ]; then
+    base=""
+  fi
+  printf '%s%s' "$base" "$rest"
+}
+
+# Is a path a folder itself, or somewhere inside it? Told by what the folder is, not by how it
+# is spelled: on the usual Mac disk "downloads" and "Downloads" are one folder.
+is_within() { # is_within PATH FOLDER
+  local path="$1"
+  while :; do
+    if [ -e "$path" ] && [ "$path" -ef "$2" ]; then
+      return 0
+    fi
+    if [ "$path" = "/" ]; then
+      return 1
+    fi
+    path=$(dirname "$path")
+  done
+}
+
+# The same question by the text of two real paths, for a folder that does not exist yet.
+is_spelled_within() { # is_spelled_within PATH FOLDER
+  case "$(lower "$1")/" in
+    "$(lower "$2")/"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# The name the original folder is kept under: free, and not where the new folder is or will be.
+original_name() {
+  local wanted="$HOME/Downloads (original)" candidate="" number=2
+  candidate="$wanted"
+  while [ -e "$candidate" ] || [ -L "$candidate" ] || is_spelled_within "$TARGET" "$(real_path "$candidate")"; do
+    candidate="$wanted $number"
+    number=$((number + 1))
+  done
+  printf '%s' "$candidate"
+}
+
+state_value() {
+  [ -f "$STATE_FILE" ] || return 0
+  sed -n "s/^$1=//p" "$STATE_FILE" | head -n 1
+}
+
+# The note that restore reads: where the original folder is kept and whether it carried the
+# system's protection. Written whole or not at all.
+write_state() { # write_state TARGET ORIGINAL ACL
+  mkdir -p "$STATE_DIR" 2>/dev/null || return 1
+  {
+    printf 'version=1\n'
+    printf 'original=%s\n' "$2"
+    printf 'acl=%s\n' "$3"
+    printf 'changed=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+    printf 'target=%s\n' "$1"
+  } >"$STATE_FILE.new" 2>/dev/null || return 1
+  mv -f "$STATE_FILE.new" "$STATE_FILE" 2>/dev/null
+}
+
+forget_state() {
+  rm -f "$STATE_FILE" "$STATE_FILE.new"
+  rmdir "$STATE_DIR" 2>/dev/null
+  return 0
+}
+
+# What stands at ~/Downloads: folder, link, nothing, or other.
+downloads_kind() {
+  if [ -L "$DOWNLOADS" ]; then
+    printf 'link'
+  elif [ -d "$DOWNLOADS" ]; then
+    printf 'folder'
+  elif [ -e "$DOWNLOADS" ]; then
+    printf 'other'
+  else
+    printf 'nothing'
+  fi
+}
+
+has_stock_acl() {
+  # shellcheck disable=SC2010  # ls is the tool that prints a folder's access list
+  ls -lde "$1" 2>/dev/null | grep -q "$STOCK_ACL"
+}
+
+protect() {
+  has_stock_acl "$1" || chmod +a "$STOCK_ACL" "$1" 2>/dev/null
+}
+
+# A folder with nothing in it but the Finder's own two files. A folder that cannot be read is
+# not known to be empty, so it does not count as one.
+holds_nothing() {
+  local found=""
+  found=$(find "$1" -mindepth 1 -maxdepth 1 ! -name .DS_Store ! -name .localized -print -quit 2>/dev/null) || return 1
+  [ -z "$found" ]
+}
+
+# Take away a folder that holds nothing; leave any other exactly as it is.
+remove_if_empty() {
+  local protected=0
+  holds_nothing "$1" || return 1
+  if has_stock_acl "$1"; then
+    protected=1
+    chmod -a "$STOCK_ACL" "$1" 2>/dev/null
+  fi
+  rm -f "$1/.DS_Store" "$1/.localized"
+  if rmdir "$1" 2>/dev/null; then
+    return 0
+  fi
+  if [ "$protected" -eq 1 ]; then
+    chmod +a "$STOCK_ACL" "$1" 2>/dev/null
+  fi
+  return 1
+}
+
+# macOS makes a new, empty Downloads folder as soon as something asks for one, which can be in
+# the moment the name is free. Take such a folder away; leave one that holds anything.
+clear_empty_downloads() {
+  if [ -L "$DOWNLOADS" ] || [ ! -d "$DOWNLOADS" ]; then
+    return 0
+  fi
+  remove_if_empty "$DOWNLOADS"
+}
+
+# Rename a folder to a name that must be free. "mv" would put it inside a folder that took the
+# name first, so the result is checked: the folder must be at the new name, and nowhere else.
+rename_exact() { # rename_exact FROM TO
+  local from="$1" to="$2" id="" nested=""
+  if [ -e "$to" ] || [ -L "$to" ]; then
+    return 1
+  fi
+  id=$(id_of "$from")
+  [ -n "$id" ] || return 1
+  mv "$from" "$to" 2>/dev/null || return 1
+  if [ "$(id_of "$to")" = "$id" ]; then
+    return 0
+  fi
+  nested="$to/$(basename "$from")"
+  if [ "$(id_of "$nested")" = "$id" ]; then
+    mv "$nested" "$from" 2>/dev/null
+  fi
+  return 1
+}
+
+# Make ~/Downloads a link to TARGET. "ln" would put the link inside a folder that took the name
+# first, so the result is checked here too.
+place_link() {
+  local tries=0 stray=""
+  while [ "$tries" -lt 3 ]; do
+    tries=$((tries + 1))
+    clear_empty_downloads || return 1
+    if [ -e "$DOWNLOADS" ] || [ -L "$DOWNLOADS" ]; then
+      return 1
+    fi
+    ln -s "$TARGET" "$DOWNLOADS" 2>/dev/null
+    if [ -L "$DOWNLOADS" ] && [ "$(readlink "$DOWNLOADS")" = "$TARGET" ]; then
+      return 0
+    fi
+    stray="$DOWNLOADS/$(basename "$TARGET")"
+    if [ -L "$stray" ] && [ "$(readlink "$stray")" = "$TARGET" ]; then
+      rm -f "$stray"
+    fi
+  done
+  return 1
+}
+
+# Is a Folder Action attached to ~/Downloads?
+#
+# The Folder Actions service keeps its list as an archive in its preferences, and each folder
+# in it as a bookmark. A bookmark stores the folder's path as one entry per part, one after
+# the other: the length (4 bytes), the type "string" (01 01 00 00), the text, padding to 4 bytes.
+# So the entry for the home folder's own name directly followed by the entry for "Downloads"
+# is there exactly when a folder action sits on ~/Downloads, and not for a folder of that name
+# somewhere else.
+bookmark_entry() {
+  local text="$1" length=0 padding=0
+  length=$(printf '%s' "$text" | wc -c | tr -d ' ')
+  padding=$(((4 - length % 4) % 4))
+  printf '%02x000000' "$length"
+  printf '01010000'
+  printf '%s' "$text" | xxd -p | tr -d '\n'
+  while [ "$padding" -gt 0 ]; do
+    printf '00'
+    padding=$((padding - 1))
+  done
+}
+
+folder_action_on_downloads() {
+  local archive="" pattern=""
+  if [ -n "${AIRDROP_FOLDER_ACTIONS_ARCHIVE:-}" ]; then
+    archive=$(xxd -p "$AIRDROP_FOLDER_ACTIONS_ARCHIVE" 2>/dev/null | tr -d '\n')
+  else
+    archive=$(defaults export com.apple.FolderActionsDispatcher - 2>/dev/null |
+      plutil -extract folderActions xml1 -o - - 2>/dev/null |
+      sed -n '/<data>/,/<\/data>/p' | sed 's/<[^>]*>//g' | tr -d ' \t\n' |
+      base64 --decode 2>/dev/null | xxd -p | tr -d '\n')
+  fi
+  [ -n "$archive" ] || return 1
+  pattern="$(bookmark_entry "$(basename "$HOME")")$(bookmark_entry Downloads)"
+  case "$archive" in
+    *"$pattern"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# When the sharing service of this user started, in seconds since 1970; nothing when it is not running.
+sharing_started() {
+  local pid="" started=""
+  pid=$(pgrep -U "$(id -u)" -x sharingd 2>/dev/null | head -n 1)
+  [ -n "$pid" ] || return 0
+  started=$(LC_ALL=C ps -o lstart= -p "$pid" 2>/dev/null)
+  [ -n "$started" ] || return 0
+  LC_ALL=C date -j -f '%a %b %d %T %Y' "$started" '+%s' 2>/dev/null
+}
+
+# AirDrop looks the Downloads folder up when the sharing service starts. Has it started since the link was made?
+sharing_is_current() {
+  local started="" linked=""
+  started=$(sharing_started)
+  [ -n "$started" ] || return 0 # not running: it looks the folder up when it starts
+  linked=$(stat -f %B "$DOWNLOADS" 2>/dev/null)
+  [ -n "$linked" ] || return 0
+  [ "$started" -ge "$linked" ]
+}
+
+restart_sharing() {
+  local tries=0
+  if [ -n "${AIRDROP_FOLDER_SKIP_RESTART:-}" ]; then
+    say "Sharing service left running (AIRDROP_FOLDER_SKIP_RESTART is set)."
+    return 0
+  fi
+  killall SharingXPCHelper >/dev/null 2>&1
+  killall sharingd >/dev/null 2>&1
+  while [ "$tries" -lt 10 ]; do # macOS starts it again by itself
+    if pgrep -U "$(id -u)" -x sharingd >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.5
+    tries=$((tries + 1))
+  done
+  say "Restarted the sharing service. AirDrop and Handoff pause for a moment."
+}
+
+# Move what a folder holds into another, never replacing anything there. Ends well only when
+# the folder could be emptied and removed.
+move_contents() { # move_contents FROM TO
+  local from="$1" to="$2" item="" name="" moved=0 kept=0 own=0
+  if ! find "$from" -mindepth 1 -maxdepth 1 -print -quit >/dev/null 2>&1; then
+    say "Could not read $(short "$from"), so nothing was moved out of it. macOS may first have to"
+    say "allow your terminal app to use the Downloads folder (System Settings > Privacy & Security)."
+    return 1
+  fi
+  while IFS= read -r -d '' item; do
+    name=$(basename "$item")
+    case "$name" in
+      .DS_Store | .localized) continue ;;
+    esac
+    if [ -n "$SELF_ID" ] && [ "$(id_of "$item")" = "$SELF_ID" ]; then
+      own=1
+    elif [ -e "$to/$name" ] || [ -L "$to/$name" ]; then
+      kept=$((kept + 1))
+    elif mv -n "$item" "$to/" 2>/dev/null && [ ! -e "$item" ] && [ ! -L "$item" ]; then
+      moved=$((moved + 1))
+    else
+      kept=$((kept + 1))
+    fi
+  done < <(find "$from" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+  say "Moved $moved item(s) into $(short "$to")."
+  if [ "$kept" -gt 0 ]; then
+    say "$kept item(s) stayed in $(short "$from"): a name was taken in the new folder, or the item could not be moved."
+  fi
+  if [ "$own" -eq 1 ]; then
+    say "This script stayed in $(short "$from")."
+  fi
+  if [ "$kept" -gt 0 ] || [ "$own" -eq 1 ]; then
+    return 1
+  fi
+  if [ -n "$CWD_ID" ] && [ "$(id_of "$from")" = "$CWD_ID" ]; then
+    say "The emptied $(short "$from") is left in place because this terminal is in it."
+    return 1
+  fi
+  if remove_if_empty "$from"; then
+    say "Removed the emptied $(short "$from")."
+    return 0
+  fi
+  return 1
+}
+
+# Sets WANTED and TARGET for the folder to use, without creating it.
+choose_target() {
+  WANTED="$1"
+  if [ "$WANTED" = "icloud" ]; then
+    if [ ! -d "$ICLOUD_DRIVE" ]; then
+      die "iCloud Drive is not turned on for this account (there is no $(short "$ICLOUD_DRIVE"))."
+    fi
+    WANTED="$ICLOUD_DRIVE/Downloads"
+  fi
+  case "$WANTED" in
+    *'
+'* | *$'\r'*) die "a folder name with a line break in it cannot be used." ;;
+  esac
+  WANTED=$(absolute_path "$WANTED")
+  if [ -e "$WANTED" ] && [ ! -d "$WANTED" ]; then
+    die "$(short "$WANTED") is not a folder."
+  fi
+  TARGET=$(real_path "$WANTED") || die "cannot open $(short "$WANTED")."
+}
+
+# The disk a folder is on, or the disk of the nearest folder above it that exists.
+disk_of() {
+  local path="$1"
+  while [ ! -e "$path" ]; do
+    path=$(dirname "$path")
+  done
+  stat -f %d "$path" 2>/dev/null
+}
+
+cmd_set() {
+  local kind="" original="" kept="" leftover="" acl=0 old_link="" old_acl="" home_real=""
+  kind=$(downloads_kind)
+  if [ "$kind" = "other" ]; then
+    die "$(short "$DOWNLOADS") is neither a folder nor a link. Nothing changed."
+  fi
+  if [ "$MOVE" -eq 1 ] && [ "$kind" != "folder" ]; then
+    die "--move brings over what an ordinary Downloads folder holds, and $(short "$DOWNLOADS") is not one now. Leave --move out."
+  fi
+  kept=$(state_value original)
+  if [ "$kind" != "link" ] && [ -n "$kept" ] && [ -d "$kept" ]; then
+    if ! holds_nothing "$kept"; then
+      warn "An earlier change kept your original folder as $(short "$kept"), and $(short "$DOWNLOADS")"
+      warn "is not the link any more. Run '$PROGRAM restore' first, then set the folder again."
+      exit 1
+    fi
+    leftover="$kept" # emptied, by --move or by hand: only its shell is left to clear away
+    kept=""
+  fi
+
+  # Already there.
+  if [ -d "$TARGET" ] && [ "$TARGET" -ef "$DOWNLOADS" ]; then
+    if [ "$kind" = "folder" ]; then
+      say "$(short "$DOWNLOADS") is that folder already. Nothing to change."
+      return 0
+    fi
+    say "$(short "$DOWNLOADS") already leads to $(short "$TARGET")."
+    if sharing_is_current; then
+      say "AirDrop saves there."
+    elif [ "$DRY_RUN" -eq 1 ]; then
+      say "Would restart the sharing service: it has been running since before the link was made."
+    else
+      restart_sharing
+    fi
+    return 0
+  fi
+
+  # What cannot work.
+  home_real=$(real_path "$HOME") || die "cannot open the home folder."
+  if [ -d "$TARGET" ] && is_within "$HOME" "$TARGET"; then
+    die "$(short "$WANTED") holds your home folder; it is no place for downloads. Choose a folder inside your home folder or on a disk."
+  fi
+  if [ "$kind" = "folder" ] && is_within "$TARGET" "$DOWNLOADS"; then
+    die "$(short "$WANTED") is inside Downloads. Choose a folder outside it: Downloads itself is set aside."
+  fi
+  if is_spelled_within "$TARGET" "$home_real/Downloads"; then
+    die "$(short "$WANTED") is inside Downloads. Choose a folder outside it."
+  fi
+  if [ -d "$TARGET" ] && [ ! -w "$TARGET" ]; then
+    die "$(short "$TARGET") cannot be written to."
+  fi
+
+  if [ "$IGNORE_ACTIONS" -eq 0 ] && folder_action_on_downloads; then
+    warn "A Folder Action is attached to your Downloads folder."
+    warn "After the change it would run on $(short "$TARGET") itself, and an action that moves"
+    warn "files out of Downloads could then move them onto themselves."
+    warn "Remove it first: in the Finder, right-click a folder > Services > Folder Actions Setup,"
+    warn "select Downloads and click the minus button. Then run this again."
+    warn "(To go on anyway, add --ignore-folder-actions.)"
+    exit 1
+  fi
+
+  # The plan.
+  say "AirDrop files, and everything else that is saved into Downloads, will arrive in:"
+  say "  $(short "$TARGET")"
+  say ""
+  if [ ! -d "$TARGET" ]; then
+    say "  - create the folder $(short "$TARGET")"
+  fi
+  if [ "$kind" = "folder" ]; then
+    original=$(original_name)
+    say "  - rename $(short "$DOWNLOADS") to $(short "$original") (what is in it stays in it)"
+  elif [ "$kind" = "link" ]; then
+    say "  - $(short "$DOWNLOADS") is a link already; point it at the new folder"
+  fi
+  say "  - make $(short "$DOWNLOADS") a link to $(short "$TARGET")"
+  if [ -n "$leftover" ]; then
+    say "  - remove the empty $(short "$leftover") that an earlier change left"
+  fi
+  if [ "$MOVE" -eq 1 ]; then
+    say "  - move what is in Downloads now into the new folder (nothing there is replaced)"
+  fi
+  say "  - restart the sharing service, so that AirDrop notices"
+  say ""
+  if [ "$(disk_of "$TARGET")" != "$(disk_of "$HOME")" ]; then
+    say "Note: that folder is on another disk. While the disk is not connected, AirDrop and"
+    say "downloads have nowhere to go."
+    say ""
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    say "Dry run: nothing changed."
+    return 0
+  fi
+  if ! confirm "Go on?"; then
+    say "Nothing changed."
+    return 1
+  fi
+  if [ "$(downloads_kind)" != "$kind" ]; then
+    die "$(short "$DOWNLOADS") changed while this was waiting. Nothing changed; run it again."
+  fi
+  if [ -n "$leftover" ]; then
+    remove_if_empty "$leftover" || warn "Could not remove the empty $(short "$leftover"); it is left where it is."
+  fi
+
+  if [ ! -d "$TARGET" ]; then
+    mkdir -p "$TARGET" 2>/dev/null || die "could not create $(short "$TARGET"). Your Downloads folder is unchanged."
+    TARGET=$(real_path "$TARGET") || die "cannot open $(short "$TARGET"). Your Downloads folder is unchanged."
+    if [ "$(downloads_kind)" != "$kind" ] || { [ "$kind" = "folder" ] && is_within "$TARGET" "$DOWNLOADS"; }; then
+      die "$(short "$TARGET") cannot be used: Downloads changed meanwhile, or the folder lies inside it. Your Downloads folder is unchanged."
+    fi
+  fi
+
+  if [ "$kind" = "folder" ]; then
+    if has_stock_acl "$DOWNLOADS"; then
+      acl=1
+    fi
+    # The note comes first: if anything stops between the next two steps, restore finds the folder.
+    if ! write_state "$TARGET" "$original" "$acl"; then
+      die "could not write $(short "$STATE_FILE"), which restore needs. Your Downloads folder is unchanged."
+    fi
+    if [ "$acl" -eq 1 ]; then
+      chmod -a "$STOCK_ACL" "$DOWNLOADS" 2>/dev/null
+    fi
+    if ! rename_exact "$DOWNLOADS" "$original"; then
+      if [ "$acl" -eq 1 ]; then
+        protect "$DOWNLOADS"
+      fi
+      forget_state
+      warn ""
+      warn "macOS did not let this program rename the Downloads folder. It is unchanged."
+      warn "Allow your terminal app under System Settings > Privacy & Security > Files and Folders"
+      warn "(or Full Disk Access), then run this again."
+      exit 1
+    fi
+    if ! place_link; then
+      if clear_empty_downloads && rename_exact "$original" "$DOWNLOADS"; then
+        if [ "$acl" -eq 1 ]; then
+          protect "$DOWNLOADS"
+        fi
+        forget_state
+        die "could not create the link. Your Downloads folder is back as it was."
+      fi
+      die "could not create the link, and your Downloads folder is now $(short "$original"). Run '$PROGRAM restore' to put it back."
+    fi
+  elif [ "$kind" = "link" ]; then
+    old_acl=$(state_value acl)
+    old_link=$(readlink "$DOWNLOADS")
+    rm -f "$DOWNLOADS"
+    if ! place_link; then
+      if [ ! -e "$DOWNLOADS" ] && [ ! -L "$DOWNLOADS" ]; then
+        ln -s "$old_link" "$DOWNLOADS" 2>/dev/null
+      fi
+      if [ -L "$DOWNLOADS" ] && [ "$(readlink "$DOWNLOADS")" = "$old_link" ]; then
+        die "could not point the link at the new folder. It leads where it led before."
+      fi
+      die "could not point the link at the new folder, and something else stands at $(short "$DOWNLOADS") now. The link led to $(short "$old_link"). Run '$PROGRAM status' to see what is there."
+    fi
+    write_state "$TARGET" "$kept" "${old_acl:-0}" || warn "Could not write $(short "$STATE_FILE")."
+    original="$kept"
+  else
+    place_link || die "could not create the link at $(short "$DOWNLOADS")."
+    write_state "$TARGET" "" 0 || warn "Could not write $(short "$STATE_FILE")."
+  fi
+  say "$(short "$DOWNLOADS") now leads to $(short "$TARGET")."
+
+  if [ "$MOVE" -eq 1 ] && [ -d "$original" ]; then
+    if move_contents "$original" "$TARGET"; then
+      write_state "$TARGET" "" "$acl" || true
+      original=""
+    fi
+  fi
+
+  restart_sharing
+
+  say ""
+  say "Done. Send yourself a file by AirDrop to see it arrive in $(short "$TARGET")."
+  if [ "$MOVE" -eq 0 ] && [ -n "$original" ] && [ -d "$original" ]; then
+    say "Your earlier downloads are in $(short "$original")."
+    if [ -n "$SELF_ID" ] && [ "$(id_of "$original/$(basename "$0")")" = "$SELF_ID" ]; then
+      say "This script is in there now as well."
+    fi
+  fi
+  say "The Finder sidebar and the Dock may still show the earlier folder: drag the new one there."
+  say "To undo: $PROGRAM restore"
+}
+
+cmd_restore() {
+  local kind="" original="" acl="" target="" swap=0
+  kind=$(downloads_kind)
+  original=$(state_value original)
+  acl=$(state_value acl)
+  if [ -n "$original" ] && [ ! -d "$original" ]; then
+    original=""
+  fi
+
+  case "$kind" in
+    other) die "$(short "$DOWNLOADS") is neither a folder nor a link. Nothing changed." ;;
+    folder)
+      if [ -n "$original" ] && ! holds_nothing "$DOWNLOADS" && holds_nothing "$original"; then
+        # The kept folder was emptied, by --move or by hand: only its shell is left to clear away.
+        if [ "$DRY_RUN" -eq 1 ]; then
+          say "Would remove the empty $(short "$original") that an earlier change left."
+          return 0
+        fi
+        if remove_if_empty "$original"; then
+          say "Removed the empty $(short "$original") that an earlier change left."
+          original=""
+        fi
+      fi
+      if [ -z "$original" ]; then
+        say "$(short "$DOWNLOADS") is an ordinary folder. Nothing to restore."
+        if [ "$DRY_RUN" -eq 0 ]; then
+          # A run that was cut short may have taken the folder's protection off without renaming it.
+          if [ "$acl" = "1" ]; then
+            protect "$DOWNLOADS"
+          fi
+          forget_state
+        fi
+        return 0
+      fi
+      if ! holds_nothing "$DOWNLOADS"; then
+        warn "$(short "$DOWNLOADS") is an ordinary folder again and holds files (or cannot be read), and your"
+        warn "original folder is still kept as $(short "$original"). Move what you need from one to the"
+        warn "other yourself; this program will not merge them. Once the kept folder is empty, run"
+        warn "this again and it is cleared away. Nothing changed."
+        exit 1
+      fi
+      swap=1
+      say "This puts your original folder back:"
+      say "  - remove the empty $(short "$DOWNLOADS")"
+      say "  - rename $(short "$original") back to $(short "$DOWNLOADS")"
+      ;;
+    nothing)
+      say "This makes $(short "$DOWNLOADS") an ordinary folder again:"
+      if [ -n "$original" ]; then
+        say "  - rename $(short "$original") back to $(short "$DOWNLOADS")"
+      else
+        say "  - create an empty $(short "$DOWNLOADS")"
+      fi
+      ;;
+    link)
+      target=$(readlink "$DOWNLOADS")
+      say "This makes $(short "$DOWNLOADS") an ordinary folder again:"
+      say "  - remove the link (the folder it leads to, $(short "$target"), keeps all its files)"
+      if [ -n "$original" ]; then
+        say "  - rename $(short "$original") back to $(short "$DOWNLOADS")"
+      else
+        say "  - create an empty $(short "$DOWNLOADS")"
+      fi
+      ;;
+  esac
+  say "  - restart the sharing service, so that AirDrop notices"
+  say ""
+  if [ "$DRY_RUN" -eq 1 ]; then
+    say "Dry run: nothing changed."
+    return 0
+  fi
+  if ! confirm "Go on?"; then
+    say "Nothing changed."
+    return 1
+  fi
+  if [ "$(downloads_kind)" != "$kind" ]; then
+    die "$(short "$DOWNLOADS") changed while this was waiting. Nothing changed; run it again."
+  fi
+
+  if [ "$kind" = "link" ]; then
+    rm -f "$DOWNLOADS"
+    if [ -L "$DOWNLOADS" ]; then
+      die "could not remove the link. Nothing changed."
+    fi
+  fi
+  if [ -n "$original" ]; then
+    if ! { clear_empty_downloads && rename_exact "$original" "$DOWNLOADS"; }; then
+      if [ "$kind" = "link" ] && [ ! -e "$DOWNLOADS" ] && [ ! -L "$DOWNLOADS" ]; then
+        ln -s "$target" "$DOWNLOADS" 2>/dev/null
+      fi
+      if [ "$kind" = "link" ] && [ -L "$DOWNLOADS" ] && [ "$(readlink "$DOWNLOADS")" = "$target" ]; then
+        die "could not rename $(short "$original"). The link is back as it was."
+      fi
+      die "could not rename $(short "$original") to $(short "$DOWNLOADS"). It is still kept under that name; run this again."
+    fi
+  elif [ ! -d "$DOWNLOADS" ]; then
+    if ! mkdir "$DOWNLOADS" 2>/dev/null; then
+      if [ "$kind" = "link" ] && [ ! -e "$DOWNLOADS" ] && [ ! -L "$DOWNLOADS" ]; then
+        ln -s "$target" "$DOWNLOADS" 2>/dev/null
+      fi
+      if [ "$kind" = "link" ] && [ -L "$DOWNLOADS" ] && [ "$(readlink "$DOWNLOADS")" = "$target" ]; then
+        die "could not create $(short "$DOWNLOADS"). The link is back as it was."
+      fi
+      die "could not create $(short "$DOWNLOADS"). Run '$PROGRAM status' to see what stands there now."
+    fi
+  fi
+  if [ "$acl" = "1" ]; then
+    protect "$DOWNLOADS"
+  fi
+  forget_state
+  say "$(short "$DOWNLOADS") is an ordinary folder again."
+  restart_sharing
+  if [ "$kind" = "link" ]; then
+    say ""
+    say "Files that arrived in the meantime are still in $(short "$target")."
+  fi
+  if [ "$swap" -eq 0 ] && [ -z "$original" ] && [ -d "$HOME/Downloads (original)" ]; then
+    say "There is a folder $(short "$HOME/Downloads (original)"); if it holds earlier downloads, move them back yourself."
+  fi
+}
+
+cmd_status() {
+  local kind="" target="" original="" trouble=0
+  kind=$(downloads_kind)
+  original=$(state_value original)
+  if [ -n "$original" ] && [ ! -d "$original" ]; then
+    original=""
+  fi
+  case "$kind" in
+    folder)
+      say "AirDrop and downloads are saved in $(short "$DOWNLOADS"), the standard folder."
+      ;;
+    link)
+      target=$(readlink "$DOWNLOADS")
+      say "AirDrop and downloads are saved in $(short "$target")."
+      say "  $(short "$DOWNLOADS") is a link to that folder."
+      if [ ! -d "$DOWNLOADS/" ]; then
+        say "  Problem: that folder is missing, so there is nowhere to save. Create it, or run: $PROGRAM restore"
+        trouble=1
+      elif sharing_is_current; then
+        say "  The sharing service started after the link was made: AirDrop saves there."
+      else
+        say "  Problem: the sharing service has been running since before the link was made, so AirDrop"
+        say "  may still save to the earlier folder. Run: $PROGRAM restart"
+        trouble=1
+      fi
+      if [ -n "$original" ]; then
+        say "  The original folder is kept as $(short "$original")."
+      fi
+      ;;
+    nothing)
+      say "There is no $(short "$DOWNLOADS"). macOS creates one when something asks for it."
+      ;;
+    *)
+      say "Problem: $(short "$DOWNLOADS") is neither a folder nor a link."
+      trouble=1
+      ;;
+  esac
+  if [ "$kind" != "link" ] && [ -n "$original" ]; then
+    say "  Problem: an earlier change kept your original folder as $(short "$original"), and"
+    say "  $(short "$DOWNLOADS") is not the link any more. Run: $PROGRAM restore"
+    trouble=1
+  fi
+  if folder_action_on_downloads; then
+    say "  A Folder Action is attached to the Downloads folder."
+  fi
+  return "$trouble"
+}
+
+cmd_ask() {
+  local choice="" typed=""
+  say "Where should AirDrop save the files you receive?"
+  say ""
+  say "  1) iCloud Drive > Downloads"
+  say "  2) Another folder"
+  say "  q) Quit"
+  say ""
+  printf 'Choose 1, 2 or q: '
+  IFS= read -r choice || choice="q"
+  case "$choice" in
+    1) choose_target icloud ;;
+    2)
+      say "Type the folder's path, or drag the folder from the Finder into this window, then press Return."
+      printf 'Folder: '
+      IFS= read -r typed || typed=""
+      typed=$(typed_path "$typed")
+      [ -n "$typed" ] || die "no folder given. Nothing changed."
+      choose_target "$typed"
+      ;;
+    *)
+      say "Nothing changed."
+      return 0
+      ;;
+  esac
+  say ""
+  cmd_set
+}
+
+main() {
+  local command="" folder="" argument="" given=""
+  if [ "$(uname -s)" != "Darwin" ]; then
+    die "this is for macOS."
+  fi
+  if [ "$(id -u)" -eq 0 ]; then
+    die "run it as yourself, without sudo: it changes only your own home folder."
+  fi
+  for argument in "$@"; do
+    case "$argument" in
+      --dry-run)
+        DRY_RUN=1
+        given="$given $argument"
+        ;;
+      --yes | -y)
+        ASSUME_YES=1
+        given="$given $argument"
+        ;;
+      --move)
+        MOVE=1
+        given="$given $argument"
+        ;;
+      --ignore-folder-actions)
+        IGNORE_ACTIONS=1
+        given="$given $argument"
+        ;;
+      --help | -h | help)
+        usage
+        exit 0
+        ;;
+      --version | -V)
+        say "$PROGRAM $VERSION"
+        exit 0
+        ;;
+      -*) die "unknown option $argument (see $PROGRAM --help)" ;;
+      *)
+        if [ -z "$command" ]; then
+          command="$argument"
+        elif [ -z "$folder" ]; then
+          folder="$argument"
+        else
+          die "too many words (see $PROGRAM --help). A folder name with spaces needs quotes."
+        fi
+        ;;
+    esac
+  done
+  SELF_ID=$(id_of "$0")
+  CWD_ID=$(id_of .)
+  case "$command" in
+    "")
+      if [ -t 0 ] || [ -n "${AIRDROP_FOLDER_ASK:-}" ]; then
+        cmd_ask
+      else
+        usage
+        exit 2
+      fi
+      ;;
+    set)
+      [ -n "$folder" ] || die "set needs a folder: $PROGRAM set FOLDER (or: $PROGRAM set icloud)"
+      choose_target "$folder"
+      cmd_set
+      ;;
+    restore)
+      [ -z "$folder" ] || die "restore takes no folder (see $PROGRAM --help)"
+      if [ "$MOVE" -eq 1 ] || [ "$IGNORE_ACTIONS" -eq 1 ]; then
+        die "restore takes only --dry-run and --yes"
+      fi
+      cmd_restore
+      ;;
+    status | restart)
+      [ -z "$folder" ] || die "$command takes no folder (see $PROGRAM --help)"
+      [ -z "$given" ] || die "$command takes no options (given:$given)"
+      if [ "$command" = "status" ]; then
+        cmd_status
+      else
+        restart_sharing
+      fi
+      ;;
+    *) die "unknown command $command (see $PROGRAM --help)" ;;
+  esac
+}
+
+# Run, unless the file is only being read in for its functions (the tests do that).
+if [ -z "${AIRDROP_FOLDER_FUNCTIONS_ONLY:-}" ]; then
+  main "$@"
+fi
