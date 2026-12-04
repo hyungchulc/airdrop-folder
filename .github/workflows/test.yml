@@ -12,7 +12,7 @@ jobs:
   macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Run the tests (made-up home folders)
         run: bash tests/run.sh
       # The machine is thrown away after the run, so its real home folder can stand in for a
@@ -36,6 +36,6 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: shellcheck
         run: shellcheck -s bash airdrop-folder tests/run.sh

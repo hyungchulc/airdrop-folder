@@ -129,9 +129,14 @@ folder.
 | --- | --- | --- | --- |
 | 27.3 | Apple silicon | iCloud Drive > Downloads | AirDrop files arrive in the folder |
 
-That is one Mac so far. The script's own steps (rename, link, undo, the refusals) are covered by
-tests that run on GitHub's macOS machines, but those cannot receive an AirDrop, so whether AirDrop
-follows the link on your macOS version is something only a real transfer shows.
+That is one Mac so far, and no report from anyone else yet. No step uses anything that System
+Integrity Protection guards, but until other Macs have confirmed it, treat your first transfer as the
+test: if the file does not arrive, `restore` undoes the change.
+
+The script's own steps are covered by tests that run on GitHub's macOS machines: checks against made-up
+home folders, and one run that sets and restores the machine's real, protected Downloads
+folder (macOS 26.7 when this was written). Those machines cannot receive an AirDrop, so whether
+AirDrop follows the link on your macOS version is something only a real transfer shows.
 
 If you try it, please [open an issue](https://github.com/hyungchulc/airdrop-folder/issues) with your
 macOS version, the kind of folder and whether the file arrived. Both answers help, and the table
