@@ -1,6 +1,7 @@
 #!/bin/bash
 # Deterministic file-safety regressions. Actual temporary files are used; Linux adapts only
 # BSD stat and mv -h. These tests do not prove APFS, TCC, ACL, iCloud or cross-volume behavior.
+# shellcheck disable=SC2329,SC2034  # the stand-ins and SELF_ID/CWD_ID are used by the tool's functions, read in below
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 TOOL=${AIRDROP_FOLDER_TEST_TOOL:-"$HERE/../airdrop-folder"}
