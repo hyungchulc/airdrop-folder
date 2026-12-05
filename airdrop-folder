@@ -670,6 +670,38 @@ sharing_before_deadline() {
   return 0
 }
 
+# launchd delays the respawn of a service that exits within its first 10 seconds (sharingd's
+# "minimum runtime" in "launchctl print"), and longer each time it happens. Seen on macOS 27.3:
+# stopped one second after it had started, sharingd stayed away for 21 seconds, past the
+# verification budget below. A service that young is left to reach that age before it is stopped.
+SHARING_MINIMUM_RUNTIME=10
+sharing_wait_until_settled() { # sharing_wait_until_settled UID
+  local uid="$1" snapshot="" identity="" youngest="" now="" age=0 waited=0 status=0
+  while :; do
+    status=0
+    snapshot=$(sharing_snapshot "$uid") || status=$?
+    [ "$status" -eq 0 ] || return 0 # absent, changing or unreadable: the caller inspects it again
+    now=$(date '+%s') || now=""
+    case "$now" in '' | *[!0-9]*) warn "Could not read the clock; the sharing service was not restarted."; return 1 ;; esac
+    youngest=""
+    while IFS= read -r identity; do
+      if [ -z "$youngest" ] || [ "${identity#*:}" -gt "$youngest" ]; then youngest="${identity#*:}"; fi
+    done <<<"$snapshot"
+    age=$((now - youngest))
+    [ "$age" -gt "$SHARING_MINIMUM_RUNTIME" ] && return 0
+    if [ "$waited" -ge $((SHARING_MINIMUM_RUNTIME + 5)) ]; then
+      warn "The sharing service keeps starting anew. It was not restarted; try again in a minute."
+      return 1
+    fi
+    if [ "$waited" -eq 0 ]; then
+      say "The sharing service started moments ago. Waiting a few seconds before restarting it:"
+      say "macOS holds back a service that is stopped within its first $SHARING_MINIMUM_RUNTIME seconds."
+    fi
+    sleep 1 || { warn "Could not wait for sharingd. The sharing service was not restarted."; return 1; }
+    waited=$((waited + 1))
+  done
+}
+
 restart_sharing() {
   local uid="" before="" helpers="" after="" previous="" identity="" old="" requested=""
   local status=0 tries=0 deadline=0 fresh=0 now=""
@@ -679,6 +711,7 @@ restart_sharing() {
   fi
   uid=$(id -u) || { warn "Could not identify the account; the sharing service was not restarted."; return 1; }
   case "$uid" in '' | *[!0-9]*) warn "Could not identify the account; the sharing service was not restarted."; return 1 ;; esac
+  sharing_wait_until_settled "$uid" || return 1
   # The count also bounds retries if a system clock adjustment affects Bash's SECONDS.
   deadline=$((SECONDS + 10))
   while :; do
