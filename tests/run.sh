@@ -9,6 +9,16 @@ set -u
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 TOOL="$HERE/../airdrop-folder"
+# These suites exercise the real restart functions and command failure propagation. They
+# never signal a live service and do not use AIRDROP_FOLDER_SKIP_RESTART to hide failures.
+/bin/bash "$HERE/restart.sh" || exit 1
+/bin/bash "$HERE/move.sh" || exit 1
+/bin/bash "$HERE/recovery.sh" || exit 1
+if [ "$(uname -s)" != Darwin ]; then
+  printf 'SKIP: legacy macOS filesystem/ACL suite requires macOS; portable regressions passed.\n'
+  exit 0
+fi
+
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/airdrop-folder-tests.XXXXXX")
 ROOT=$(cd "$ROOT" && /bin/pwd -P)
 PASSED=0
@@ -284,7 +294,8 @@ tool set "$ROOT/target-movelink2" --yes --move
 check "move is refused once Downloads is a link" ended 1
 check "and the link stays" is_link_to "$HOME_DIR/Downloads" "$ROOT/target-movelink"
 tool set "$ROOT/target-movelink" --yes --move
-check "move is refused also when the link already leads to the folder" ended 1
+check "move can resume from a recorded original at the same destination" ended 0
+check "the resumed move brings over the original files" holds "$ROOT/target-movelink/two.txt" two
 
 # ---- a second folder, and links made by hand ----------------------------------------------------
 
