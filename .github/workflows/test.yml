@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Run the tests (made-up home folders)
-        run: bash tests/run.sh
+        run: /bin/bash tests/run.sh
       # The machine is thrown away after the run, so its real home folder can stand in for a
       # person's: the standard Downloads folder with its access-control entry, set and restored.
       - name: Set and restore this machine's own Downloads folder
@@ -32,10 +32,15 @@ jobs:
           test -d ~/Downloads
           test ! -L ~/Downloads
           /bin/ls -lde ~/Downloads
+      - name: Recover Downloads after an interrupted smoke test
+        if: always()
+        run: ./airdrop-folder restore --yes
 
   lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Portable failure regressions
+        run: bash tests/run.sh
       - name: shellcheck
-        run: shellcheck -s bash airdrop-folder tests/run.sh
+        run: shellcheck -s bash airdrop-folder tests/*.sh

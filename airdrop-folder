@@ -17,7 +17,7 @@ set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 
-VERSION="0.1.1"
+VERSION="0.1.2-rc1"
 PROGRAM="airdrop-folder"
 DOWNLOADS="$HOME/Downloads"
 ICLOUD_DRIVE="$HOME/Library/Mobile Documents/com~apple~CloudDocs"
@@ -35,6 +35,8 @@ WANTED=""  # the folder as it was named
 TARGET=""  # its real path, links followed
 SELF_ID="" # this script's own file: it may lie in Downloads itself
 CWD_ID=""  # the folder the terminal is in: it may be Downloads itself
+LOCK_DIR="$STATE_DIR/lock"
+LOCK_ID=""
 
 say() { printf '%s\n' "$*"; }
 warn() { printf '%s\n' "$*" >&2; }
@@ -219,22 +221,161 @@ state_value() {
 
 # The note that restore reads: where the original folder is kept and whether it carried the
 # system's protection. Written whole or not at all.
-write_state() { # write_state TARGET ORIGINAL ACL
-  mkdir -p "$STATE_DIR" 2>/dev/null || return 1
+write_state() { # write_state TARGET ORIGINAL ACL [PHASE] [ORIGINAL_ID]
+  local temporary="" original_id="${5:-}" phase="${4:-ready}" downloads_id=""
+  [ ! -L "$STATE_DIR" ] && [ ! -L "$STATE_FILE" ] || return 1
+  if [ -e "$STATE_FILE" ] && [ ! -f "$STATE_FILE" ]; then
+    return 1
+  fi
+  (umask 077; mkdir -p "$STATE_DIR") 2>/dev/null || return 1
+  temporary=$(mktemp "$STATE_DIR/.state.XXXXXX") || return 1
+  if [ -n "$2" ] && [ -z "$original_id" ] && [ -d "$2" ]; then
+    original_id=$(id_of "$2") || { rm -f "$temporary"; return 1; }
+  fi
+  downloads_id=$(id_of "$DOWNLOADS") || downloads_id=""
   {
-    printf 'version=1\n'
+    printf 'version=2\n'
     printf 'original=%s\n' "$2"
+    printf 'original_id=%s\n' "$original_id"
+    printf 'downloads_id=%s\n' "$downloads_id"
     printf 'acl=%s\n' "$3"
     printf 'changed=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')"
     printf 'target=%s\n' "$1"
-  } >"$STATE_FILE.new" 2>/dev/null || return 1
-  mv -f "$STATE_FILE.new" "$STATE_FILE" 2>/dev/null
+    printf 'phase=%s\n' "$phase"
+  } >"$temporary" 2>/dev/null || { rm -f "$temporary"; return 1; }
+  if ! mv -f "$temporary" "$STATE_FILE" 2>/dev/null; then
+    rm -f "$temporary"
+    return 1
+  fi
+  [ -f "$STATE_FILE" ] && [ ! -L "$STATE_FILE" ] && [ ! -e "$temporary" ]
 }
 
 forget_state() {
-  rm -f "$STATE_FILE" "$STATE_FILE.new"
+  rm -f "$STATE_FILE" || return 1
   rmdir "$STATE_DIR" 2>/dev/null
   return 0
+}
+
+# Only one cooperating invocation may change the folder or its recovery note. An interrupted
+# process leaves this lock only after an uncatchable kill or a machine crash; never steal it.
+acquire_lock() {
+  [ -n "$LOCK_ID" ] && return 0
+  [ ! -L "$STATE_DIR" ] || die "the recovery folder is a symbolic link. Nothing changed."
+  (umask 077; mkdir -p "$STATE_DIR") 2>/dev/null || die "cannot create the recovery folder. Nothing changed."
+  if ! (umask 077; mkdir "$LOCK_DIR") 2>/dev/null; then
+    warn "$PROGRAM: another change may be running; the lock is $(short "$LOCK_DIR")."
+    warn "If an earlier run was killed, first verify that no airdrop-folder process is running,"
+    warn "then remove only that lock folder's owner file and the empty lock folder before retrying."
+    return 1
+  fi
+  LOCK_ID=$(id_of "$LOCK_DIR") || return 1
+  if [ -z "$LOCK_ID" ] || ! printf '%s\n' "$$" >"$LOCK_DIR/owner"; then
+    rmdir "$LOCK_DIR" 2>/dev/null
+    LOCK_ID=""
+    return 1
+  fi
+  trap release_lock EXIT
+  trap 'warn "Interrupted. Recovery notes and unmoved files have been kept; run airdrop-folder status or restore."; exit 130' INT
+  trap 'warn "Interrupted. Recovery notes and unmoved files have been kept; run airdrop-folder status or restore."; exit 143' TERM
+  trap 'warn "Interrupted. Recovery notes and unmoved files have been kept; run airdrop-folder status or restore."; exit 129' HUP
+}
+
+release_lock() {
+  if [ -n "$LOCK_ID" ] && [ ! -L "$LOCK_DIR" ] && [ "$(id_of "$LOCK_DIR")" = "$LOCK_ID" ]; then
+    rm -f "$LOCK_DIR/owner"
+    rmdir "$LOCK_DIR" 2>/dev/null
+    rmdir "$STATE_DIR" 2>/dev/null
+  fi
+  LOCK_ID=""
+  return 0
+}
+
+state_signature() {
+  if [ -e "$STATE_FILE" ] || [ -L "$STATE_FILE" ]; then
+    cksum <"$STATE_FILE" 2>/dev/null
+  else
+    printf 'absent'
+  fi
+}
+
+require_safe_state() {
+  local version="" original="" expected="" phase=""
+  [ ! -L "$STATE_DIR" ] && [ ! -L "$STATE_FILE" ] || die "the recovery note or its folder is a symbolic link. Nothing changed."
+  [ -e "$STATE_FILE" ] || return 0
+  [ -f "$STATE_FILE" ] && [ -r "$STATE_FILE" ] || die "cannot read the recovery note. Nothing changed."
+  version=$(state_value version)
+  case "$version" in 1 | 2) ;; *) die "unknown recovery note version. Keep the note and inspect it before changing Downloads." ;; esac
+  phase=$(state_value phase)
+  if [ "$version" = "2" ]; then
+    case "$phase" in set-pending | ready | move-pending | move-incomplete | restore-pending | restore-cleanup) ;; *) die "unknown recovery phase. Nothing changed; inspect the recovery note." ;; esac
+  fi
+  original=$(state_value original)
+  expected=$(state_value original_id)
+  if [ -n "$original" ]; then
+    case "$original" in "$HOME"/*) ;; *) die "the recovery folder is outside your home. Nothing changed." ;; esac
+    [ "$(plain_path "$original")" = "$original" ] || die "the recovery folder path is not normalized. Nothing changed."
+    [ "$original" != "$DOWNLOADS" ] || die "the recovery note points to Downloads itself. Nothing changed."
+    [ ! -L "$original" ] || die "the kept original has become a symbolic link. Nothing changed."
+    if [ -e "$original" ]; then
+      [ -d "$original" ] || die "the kept original is no longer a folder. Nothing changed."
+      if [ -n "$expected" ] && [ "$(id_of "$original")" != "$expected" ]; then
+        die "the kept original is a different folder now. Nothing changed; inspect the recovery note."
+      fi
+    fi
+  fi
+}
+
+restart_failure_help() {
+  warn "The folder change is in place, but the sharing service restart was not verified."
+  warn "Unmoved files and the recovery note have been kept. No further files were moved."
+  warn "Retry with '$PROGRAM restart', or use '$PROGRAM restore' to restore Downloads."
+  warn "AirDrop delivery is unverified; check it with a real transfer after a successful restart."
+}
+
+# Mark a verified restart without losing a pending or incomplete file migration.
+record_restart() {
+  local phase="" original="" target="" acl="" expected="" current=""
+  [ -f "$STATE_FILE" ] || return 0
+  phase=$(state_value phase)
+  original=$(state_value original)
+  target=$(state_value target)
+  acl=$(state_value acl)
+  if [ "$phase" = "restore-cleanup" ]; then
+    warn "The service restarted, but cleanup of the earlier original is pending. Run '$PROGRAM restore'."
+    return 1
+  elif [ "$phase" = "restore-pending" ]; then
+    expected=$(state_value downloads_id)
+    current=$(id_of "$DOWNLOADS") || current=""
+    if [ "$(downloads_kind)" = "folder" ] && [ -n "$expected" ] && [ "$current" = "$expected" ] && { [ -z "$original" ] || [ ! -e "$original" ]; }; then
+      expected=$(state_value original_id)
+      if [ -n "$expected" ] && [ "$current" != "$expected" ]; then
+        warn "The restored Downloads folder does not match the recorded original. The recovery note is kept."
+        return 1
+      fi
+      forget_state || return 1
+    else
+      warn "The service restarted, but the folder restore is incomplete. Run '$PROGRAM restore'."
+      return 1
+    fi
+  else
+    if [ ! -L "$DOWNLOADS" ] || [ "$(readlink "$DOWNLOADS")" != "$target" ]; then
+      warn "The service restarted, but Downloads does not match the recovery note. Run '$PROGRAM restore'."
+      return 1
+    fi
+    case "$phase" in move-pending | move-incomplete) ;; *) phase=ready ;; esac
+    write_state "$target" "$original" "${acl:-0}" "$phase" "$(state_value original_id)" || return 1
+  fi
+}
+
+cmd_restart() {
+  require_safe_state
+  acquire_lock || return 1
+  require_safe_state
+  if ! restart_sharing; then
+    warn "The sharing service restart was not verified. Recovery notes have been kept."
+    return 1
+  fi
+  record_restart || { warn "Could not complete the recovery note. Run '$PROGRAM status' and '$PROGRAM restore' if needed."; return 1; }
 }
 
 # What stands at ~/Downloads: folder, link, nothing, or other.
@@ -269,13 +410,18 @@ holds_nothing() {
 
 # Take away a folder that holds nothing; leave any other exactly as it is.
 remove_if_empty() {
-  local protected=0
+  local protected=0 folder_id=""
+  [ -d "$1" ] && [ ! -L "$1" ] || return 1
+  folder_id=$(id_of "$1") || return 1
+  [ -n "$folder_id" ] || return 1
   holds_nothing "$1" || return 1
+  [ ! -L "$1" ] && [ "$(id_of "$1")" = "$folder_id" ] || return 1
   if has_stock_acl "$1"; then
     protected=1
-    chmod -a "$STOCK_ACL" "$1" 2>/dev/null
+    chmod -a "$STOCK_ACL" "$1" 2>/dev/null || return 1
   fi
-  rm -f "$1/.DS_Store" "$1/.localized"
+  rm -f "$1/.DS_Store" "$1/.localized" 2>/dev/null
+  [ ! -L "$1" ] && [ "$(id_of "$1")" = "$folder_id" ] || return 1
   if rmdir "$1" 2>/dev/null; then
     return 0
   fi
@@ -294,47 +440,86 @@ clear_empty_downloads() {
   remove_if_empty "$DOWNLOADS"
 }
 
-# Rename a folder to a name that must be free. "mv" would put it inside a folder that took the
-# name first, so the result is checked: the folder must be at the new name, and nowhere else.
+# Rename a folder to a name that must be free. A racing directory can make mv nest it.
+# Return 2 when its observed location needs recovery, and keep that path for the caller's
+# journal. Return 1 only when the source is still at its original path (or not identified).
 rename_exact() { # rename_exact FROM TO
-  local from="$1" to="$2" id="" nested=""
+  local from="$1" to="$2" id="" nested="" rc=0
+  RENAME_RECOVERY_PATH=""
   if [ -e "$to" ] || [ -L "$to" ]; then
     return 1
   fi
   id=$(id_of "$from")
   [ -n "$id" ] || return 1
-  mv "$from" "$to" 2>/dev/null || return 1
+  # -h is the macOS flag for not following a destination symlink that appeared meanwhile.
+  mv -n -h "$from" "$to" 2>/dev/null || rc=$?
   if [ "$(id_of "$to")" = "$id" ]; then
     return 0
   fi
-  nested="$to/$(basename "$from")"
-  if [ "$(id_of "$nested")" = "$id" ]; then
-    mv "$nested" "$from" 2>/dev/null
+  if [ "$(id_of "$from")" = "$id" ]; then
+    return 1
   fi
-  return 1
+  nested="$to/${from##*/}"
+  if [ "$(id_of "$nested")" = "$id" ]; then
+    # Roll back only to a vacant name. Never overwrite a new Downloads or merge into it.
+    if [ ! -e "$from" ] && [ ! -L "$from" ]; then
+      mv -n -h "$nested" "$from" 2>/dev/null || true
+      if [ "$(id_of "$from")" = "$id" ]; then
+        return 1
+      fi
+      # Even the rollback can encounter a new directory at FROM.
+      if [ "$(id_of "$from/${nested##*/}")" = "$id" ]; then
+        RENAME_RECOVERY_PATH="$from/${nested##*/}"
+      fi
+    fi
+    if [ -z "$RENAME_RECOVERY_PATH" ] && [ "$(id_of "$nested")" = "$id" ]; then
+      RENAME_RECOVERY_PATH="$nested"
+    fi
+  fi
+  if [ -n "$RENAME_RECOVERY_PATH" ]; then
+    warn "Rename interrupted by another folder: the original is at $(short "$RENAME_RECOVERY_PATH")."
+  else
+    warn "Could not verify the renamed folder (mv status $rc). Check $(short "$from") and $(short "$to")."
+  fi
+  return 2
 }
 
 # Make ~/Downloads a link to TARGET. "ln" would put the link inside a folder that took the name
 # first, so the result is checked here too.
-place_link() {
-  local tries=0 stray=""
+place_link() (
+  local tries=0 stray="" link_tmp="" candidate="" link_id=""
+  link_tmp=$(mktemp -d "${DOWNLOADS%/*}/.airdrop-folder-link.XXXXXX") || return 1
+  candidate="$link_tmp/Downloads"
+  # A private candidate gives us an inode to recognize. Matching link text alone cannot
+  # establish that a stray nested link was created by this invocation.
+  trap 'if [ -n "$link_id" ] && [ "$(id_of "$candidate")" = "$link_id" ]; then rm -f "$candidate"; fi; rmdir "$link_tmp" 2>/dev/null' EXIT
   while [ "$tries" -lt 3 ]; do
     tries=$((tries + 1))
     clear_empty_downloads || return 1
     if [ -e "$DOWNLOADS" ] || [ -L "$DOWNLOADS" ]; then
       return 1
     fi
-    ln -s "$TARGET" "$DOWNLOADS" 2>/dev/null
-    if [ -L "$DOWNLOADS" ] && [ "$(readlink "$DOWNLOADS")" = "$TARGET" ]; then
+    ln -s "$TARGET" "$candidate" 2>/dev/null || return 1
+    link_id=$(id_of "$candidate") || return 1
+    [ -n "$link_id" ] || return 1
+    mv -n -h "$candidate" "$DOWNLOADS" 2>/dev/null || true
+    if [ -L "$DOWNLOADS" ] && [ "$(id_of "$DOWNLOADS")" = "$link_id" ] &&
+       [ "$(readlink "$DOWNLOADS")" = "$TARGET" ]; then
       return 0
     fi
-    stray="$DOWNLOADS/$(basename "$TARGET")"
-    if [ -L "$stray" ] && [ "$(readlink "$stray")" = "$TARGET" ]; then
-      rm -f "$stray"
+    stray="$DOWNLOADS/Downloads"
+    if [ -L "$stray" ] && [ "$(id_of "$stray")" = "$link_id" ]; then
+      rm -f "$stray" || return 1
+    elif [ "$(id_of "$candidate")" = "$link_id" ]; then
+      rm -f "$candidate" || return 1
+    else
+      warn "Could not locate the temporary Downloads link; inspect $(short "$DOWNLOADS")."
+      return 1
     fi
+    link_id=""
   done
   return 1
-}
+)
 
 # Is a Folder Action attached to ~/Downloads?
 #
@@ -375,68 +560,286 @@ folder_action_on_downloads() {
   esac
 }
 
-# When the sharing service of this user started, in seconds since 1970; nothing when it is not running.
-sharing_started() {
-  local pid="" started=""
-  pid=$(pgrep -U "$(id -u)" -x sharingd 2>/dev/null | head -n 1)
-  [ -n "$pid" ] || return 0
-  started=$(LC_ALL=C ps -o lstart= -p "$pid" 2>/dev/null)
-  [ -n "$started" ] || return 0
-  LC_ALL=C date -j -f '%a %b %d %T %Y' "$started" '+%s' 2>/dev/null
+# Read a process identity, including the start time. A PID by itself can be reused.
+# Return 1 for a process that disappeared while being inspected, 2 for unreadable data,
+# and 3 when the PID now belongs to another process (which must never be signalled).
+sharing_process() { # sharing_process PID UID NAME
+  local pid="$1" wanted_uid="$2" wanted_name="$3" details="" status=0
+  local process_uid="" weekday="" month="" day="" clock="" year="" state="" command="" started=""
+  case "$pid" in '' | *[!0-9]*) return 2 ;; esac
+  [ "$pid" -gt 1 ] 2>/dev/null || return 2
+  details=$(LC_ALL=C ps -p "$pid" -o uid= -o lstart= -o state= -o comm= 2>/dev/null) || status=$?
+  if [ "$status" -ne 0 ]; then
+    [ "$status" -eq 1 ] && [ -z "$details" ] && return 1
+    return 2
+  fi
+  [ -n "$details" ] || return 2
+  case "$details" in *$'\n'*) return 2 ;; esac
+  read -r process_uid weekday month day clock year state command <<<"$details"
+  [ "$process_uid" = "$wanted_uid" ] && [ "${command##*/}" = "$wanted_name" ] || return 3
+  case "$state" in
+    I* | R* | S* | U*) ;;
+    T* | Z* | X*) return 1 ;;
+    *) return 2 ;;
+  esac
+  started=$(LC_ALL=C date -j -f '%a %b %d %T %Y' "$weekday $month $day $clock $year" '+%s' 2>/dev/null) || return 2
+  case "$started" in '' | *[!0-9]*) return 2 ;; esac
+  printf '%s:%s\n' "$pid" "$started"
 }
 
-# AirDrop looks the Downloads folder up when the sharing service starts. Has it started since the link was made?
+# A complete, sorted set of identities for this user's process name. In particular,
+# pgrep's "no matches" (1) is different from an inspection error (2 or greater).
+# Return 3 for a changing snapshot; callers retry it within their existing deadline.
+sharing_snapshot() { # sharing_snapshot UID [NAME]
+  local wanted_uid="$1" name="${2:-sharingd}" pids="" pid="" identity="" records="" status=0
+  pids=$(pgrep -U "$wanted_uid" -x "$name" 2>/dev/null) || status=$?
+  if [ "$status" -eq 1 ] && [ -z "$pids" ]; then
+    return 1
+  fi
+  [ "$status" -eq 0 ] && [ -n "$pids" ] || return 2
+  while IFS= read -r pid; do
+    status=0
+    identity=$(sharing_process "$pid" "$wanted_uid" "$name") || status=$?
+    case "$status" in
+      0) records="$records$identity
+" ;;
+      1 | 3) return 3 ;;
+      *) return 2 ;;
+    esac
+  done <<<"$pids"
+  printf '%s' "$records" | LC_ALL=C sort -u
+}
+
+# The oldest running sharingd start, in epoch seconds. A missing service or an inspection
+# failure is not evidence that AirDrop already knows about the current Downloads path.
+sharing_started() {
+  local uid="" snapshot="" identity="" started="" oldest=""
+  uid=$(id -u) || return 2
+  case "$uid" in '' | *[!0-9]*) return 2 ;; esac
+  snapshot=$(sharing_snapshot "$uid") || return $?
+  while IFS= read -r identity; do
+    started="${identity#*:}"
+    if [ -z "$oldest" ] || [ "$started" -lt "$oldest" ]; then
+      oldest="$started"
+    fi
+  done <<<"$snapshot"
+  [ -n "$oldest" ] || return 2
+  printf '%s\n' "$oldest"
+}
+
+# Birth time and ps's lstart have only one-second precision. Equality cannot prove that
+# the process started after the link, so status treats that case conservatively.
 sharing_is_current() {
   local started="" linked=""
-  started=$(sharing_started)
-  [ -n "$started" ] || return 0 # not running: it looks the folder up when it starts
-  linked=$(stat -f %B "$DOWNLOADS" 2>/dev/null)
-  [ -n "$linked" ] || return 0
-  [ "$started" -ge "$linked" ]
+  started=$(sharing_started) || return 1
+  linked=$(stat -f %B "$DOWNLOADS" 2>/dev/null) || return 1
+  case "$linked" in '' | *[!0-9]*) return 1 ;; esac
+  [ "$started" -gt "$linked" ]
+}
+
+# TERM only the exact identities inspected for the current UID and process name.
+# A vanished/reused PID is left alone. Failure to send a requested signal is an error.
+sharing_signal() { # sharing_signal UID NAME SNAPSHOT [DEADLINE]
+  local uid="$1" name="$2" snapshot="$3" deadline="${4:-}" identity="" current="" status=0
+  [ -n "$snapshot" ] || return 0
+  while IFS= read -r identity; do
+    status=0
+    current=$(sharing_process "${identity%%:*}" "$uid" "$name") || status=$?
+    if [ -n "$deadline" ] && [ "$SECONDS" -ge "$deadline" ]; then
+      return 1
+    fi
+    case "$status" in
+      0)
+        if [ "$current" = "$identity" ]; then
+          kill -TERM "${identity%%:*}" 2>/dev/null || return 1
+        fi
+        ;;
+      1 | 3) ;; # gone, or the PID was reused before the signal
+      *) return 1 ;;
+    esac
+  done <<<"$snapshot"
+}
+
+# System utilities may take time too. Check again after they return, including before
+# each signal and immediately before accepting success. This is not a utility watchdog.
+sharing_before_deadline() {
+  if [ "$SECONDS" -ge "$1" ]; then
+    warn "Timed out after 10 seconds while verifying the sharing service. No restart was verified."
+    return 1
+  fi
+  return 0
 }
 
 restart_sharing() {
-  local tries=0
+  local uid="" before="" helpers="" after="" previous="" identity="" old="" requested=""
+  local status=0 tries=0 deadline=0 fresh=0 now=""
   if [ -n "${AIRDROP_FOLDER_SKIP_RESTART:-}" ]; then
     say "Sharing service left running (AIRDROP_FOLDER_SKIP_RESTART is set)."
     return 0
   fi
-  killall SharingXPCHelper >/dev/null 2>&1
-  killall sharingd >/dev/null 2>&1
-  while [ "$tries" -lt 10 ]; do # macOS starts it again by itself
-    if pgrep -U "$(id -u)" -x sharingd >/dev/null 2>&1; then
-      break
-    fi
-    sleep 0.5
+  uid=$(id -u) || { warn "Could not identify the account; the sharing service was not restarted."; return 1; }
+  case "$uid" in '' | *[!0-9]*) warn "Could not identify the account; the sharing service was not restarted."; return 1 ;; esac
+  # The count also bounds retries if a system clock adjustment affects Bash's SECONDS.
+  deadline=$((SECONDS + 10))
+  while :; do
+    status=0
+    before=$(sharing_snapshot "$uid") || status=$?
+    sharing_before_deadline "$deadline" || return 1
+    case "$status" in
+      0 | 1) break ;;
+      3) ;;
+      *) warn "Could not inspect sharingd; the sharing service was not restarted."; return 1 ;;
+    esac
     tries=$((tries + 1))
+    if [ "$tries" -ge 40 ] || [ "$SECONDS" -ge "$deadline" ]; then
+      warn "Timed out obtaining a stable sharingd identity. No restart was verified."
+      return 1
+    fi
+    sleep 0.25 || return 1
   done
-  say "Restarted the sharing service. AirDrop and Handoff pause for a moment."
-}
+  requested=$(date '+%s') || { warn "Could not read the restart time."; return 1; }
+  case "$requested" in '' | *[!0-9]*) warn "Could not read the restart time."; return 1 ;; esac
+  # lstart and link birth time have one-second resolution. Cross that boundary before
+  # signalling, so a verified replacement also proves it started after the link changed.
+  while :; do
+    now=$(date '+%s') || { warn "Could not read the restart time."; return 1; }
+    case "$now" in '' | *[!0-9]*) warn "Could not read the restart time."; return 1 ;; esac
+    sharing_before_deadline "$deadline" || return 1
+    [ "$now" -gt "$requested" ] && break
+    tries=$((tries + 1))
+    if [ "$tries" -ge 40 ] || [ "$SECONDS" -ge "$deadline" ]; then
+      warn "Timed out waiting for a distinct restart timestamp. No restart was verified."
+      return 1
+    fi
+    sleep 0.25 || { warn "Could not wait for sharingd. No restart was verified."; return 1; }
+  done
 
-# Move what a folder holds into another, never replacing anything there. Ends well only when
-# the folder could be emptied and removed.
-move_contents() { # move_contents FROM TO
-  local from="$1" to="$2" item="" name="" moved=0 kept=0 own=0
-  if ! find "$from" -mindepth 1 -maxdepth 1 -print -quit >/dev/null 2>&1; then
-    say "Could not read $(short "$from"), so nothing was moved out of it. macOS may first have to"
-    say "allow your terminal app to use the Downloads folder (System Settings > Privacy & Security)."
+  # This helper is optional. Inspect and signal only the exact identities found for
+  # this user, and report a failure as a warning.
+  status=0
+  helpers=$(sharing_snapshot "$uid" SharingXPCHelper) || status=$?
+  sharing_before_deadline "$deadline" || return 1
+  if [ "$status" -eq 0 ]; then
+    if ! sharing_signal "$uid" SharingXPCHelper "$helpers" "$deadline"; then
+      sharing_before_deadline "$deadline" || return 1
+      warn "Could not stop this account's SharingXPCHelper; continuing to verify sharingd."
+    fi
+  elif [ "$status" -ne 1 ]; then
+    warn "Could not inspect this account's SharingXPCHelper; continuing to verify sharingd."
+  fi
+  sharing_before_deadline "$deadline" || return 1
+  if ! sharing_signal "$uid" sharingd "$before" "$deadline"; then
+    sharing_before_deadline "$deadline" || return 1
+    warn "Could not stop the inspected sharingd process. No restart was verified."
     return 1
   fi
+
+  sharing_before_deadline "$deadline" || return 1
+
+  # Success requires all prior identities to be gone, every current instance to have a
+  # fresh start time, and the same new set to survive two observations 0.25 seconds apart.
+  # A PID reused within the same second is deliberately not accepted as a new identity.
+  while [ "$tries" -lt 40 ] && [ "$SECONDS" -lt "$deadline" ]; do
+    status=0
+    after=$(sharing_snapshot "$uid") || status=$?
+    sharing_before_deadline "$deadline" || return 1
+    case "$status" in
+      0)
+        fresh=1
+        while IFS= read -r identity; do
+          if [ "${identity#*:}" -le "$requested" ]; then fresh=0; fi
+          while IFS= read -r old; do
+            if [ "$identity" = "$old" ]; then fresh=0; fi
+          done <<<"$before"
+        done <<<"$after"
+        if [ "$fresh" -eq 1 ] && [ "$after" = "$previous" ]; then
+          sharing_before_deadline "$deadline" || return 1
+          say "Restarted the sharing service (verified new PID/start time). AirDrop and Handoff pause for a moment."
+          return 0
+        fi
+        if [ "$fresh" -eq 1 ]; then previous="$after"; else previous=""; fi
+        ;;
+      1 | 3) previous="" ;;
+      *) warn "Could not inspect sharingd after the signal. No restart was verified."; return 1 ;;
+    esac
+    tries=$((tries + 1))
+    sleep 0.25 || { warn "Could not wait for sharingd. No restart was verified."; return 1; }
+  done
+  warn "Timed out after 10 seconds waiting for a verified new sharingd process."
+  warn "The previous process may still be running, or macOS may not have started a replacement."
+  return 1
+}
+
+# Move only a fully enumerated set of entries. A subshell pins the destination as its working
+# directory and owns the temporary manifest/trap, without disturbing the caller's recovery trap.
+# mv -n can report success when it skipped an entry, so its exit status alone is not evidence
+# of a move. Cross-filesystem moves remain macOS copy-and-delete operations, not transactions.
+move_contents() ( # move_contents FROM TO; 0 means the original was emptied and removed
+  local from="$1" to="$2" item="" name="" moved=0 kept=0 own=0 failed=0
+  local from_id="" to_id="" item_id="" dest_id="" manifest="" move_tmp=""
+  if [ ! -d "$from" ] || [ -L "$from" ] || [ ! -d "$to" ] || [ -L "$to" ]; then
+    warn "Move stopped: the original and destination must still be ordinary folders."
+    return 1
+  fi
+  from_id=$(id_of "$from") || return 1
+  to_id=$(id_of "$to") || return 1
+  if [ -z "$from_id" ] || [ -z "$to_id" ] || [ "$from_id" = "$to_id" ]; then
+    warn "Move stopped: could not identify two distinct folders."
+    return 1
+  fi
+  move_tmp=$(mktemp -d "${TMPDIR:-/tmp}/airdrop-folder-move.XXXXXX") || return 1
+  manifest="$move_tmp/items"
+  trap 'rm -f "$manifest"; rmdir "$move_tmp" 2>/dev/null' EXIT
+  # Complete this before the first mutation. A process substitution hides find's failure.
+  if ! find "$from" -mindepth 1 -maxdepth 1 -print0 >"$manifest" 2>/dev/null; then
+    warn "Could not read all of $(short "$from"), so nothing was moved out of it. macOS may first have to"
+    warn "allow your terminal app to use the Downloads folder (System Settings > Privacy & Security)."
+    return 1
+  fi
+  cd -P "$to" 2>/dev/null || return 1
   while IFS= read -r -d '' item; do
-    name=$(basename "$item")
+    # Avoid command substitution: it would strip a file name's trailing newline characters.
+    name=${item##*/}
     case "$name" in
       .DS_Store | .localized) continue ;;
     esac
-    if [ -n "$SELF_ID" ] && [ "$(id_of "$item")" = "$SELF_ID" ]; then
-      own=1
-    elif [ -e "$to/$name" ] || [ -L "$to/$name" ]; then
-      kept=$((kept + 1))
-    elif mv -n "$item" "$to/" 2>/dev/null && [ ! -e "$item" ] && [ ! -L "$item" ]; then
-      moved=$((moved + 1))
-    else
-      kept=$((kept + 1))
+    if [ -L "$from" ] || [ "$(id_of "$from")" != "$from_id" ] ||
+       [ -L "$to" ] || [ "$(id_of "$to")" != "$to_id" ] || [ "$(id_of .)" != "$to_id" ]; then
+      warn "Move stopped: a source or destination folder changed. Check $(short "$from") and $(short "$to")."
+      failed=1
+      break
     fi
-  done < <(find "$from" -mindepth 1 -maxdepth 1 -print0 2>/dev/null)
+    item_id=$(id_of "$item") || item_id=""
+    if [ -z "$item_id" ]; then
+      warn "Move stopped: could not identify $(short "$item")."
+      failed=1
+      break
+    fi
+    if [ -n "$SELF_ID" ] && [ "$item_id" = "$SELF_ID" ]; then
+      own=1
+    elif [ -e "./$name" ] || [ -L "./$name" ]; then
+      kept=$((kept + 1))
+    elif mv -n "$item" ./ 2>/dev/null; then
+      dest_id=$(id_of "./$name") || dest_id=""
+      if [ ! -e "$item" ] && [ ! -L "$item" ] && [ -n "$dest_id" ] &&
+         { [ "${item_id%%:*}" != "${to_id%%:*}" ] || [ "$dest_id" = "$item_id" ]; }; then
+        moved=$((moved + 1))
+      elif [ -e "$item" ] || [ -L "$item" ]; then
+        # A late collision can make mv -n skip the entry with status 0.
+        kept=$((kept + 1))
+      else
+        warn "Move stopped: could not verify $(short "$to/$name"). Check both folders before continuing."
+        failed=1
+        break
+      fi
+    else
+      # A failed cross-disk copy can leave a partial destination. Keep it and the source for
+      # inspection; deleting either here could discard the only complete or newly received copy.
+      warn "Move stopped at $(short "$item"). Check the source and destination for a partial copy."
+      failed=1
+      break
+    fi
+  done <"$manifest"
   say "Moved $moved item(s) into $(short "$to")."
   if [ "$kept" -gt 0 ]; then
     say "$kept item(s) stayed in $(short "$from"): a name was taken in the new folder, or the item could not be moved."
@@ -444,10 +847,15 @@ move_contents() { # move_contents FROM TO
   if [ "$own" -eq 1 ]; then
     say "This script stayed in $(short "$from")."
   fi
-  if [ "$kept" -gt 0 ] || [ "$own" -eq 1 ]; then
+  if [ "$failed" -eq 1 ] || [ "$kept" -gt 0 ] || [ "$own" -eq 1 ]; then
     return 1
   fi
-  if [ -n "$CWD_ID" ] && [ "$(id_of "$from")" = "$CWD_ID" ]; then
+  if [ -L "$from" ] || [ "$(id_of "$from")" != "$from_id" ] ||
+     [ -L "$to" ] || [ "$(id_of "$to")" != "$to_id" ] || [ "$(id_of .)" != "$to_id" ]; then
+    warn "Move stopped: a source or destination folder changed; the original was not removed."
+    return 1
+  fi
+  if [ -n "$CWD_ID" ] && [ "$from_id" = "$CWD_ID" ]; then
     say "The emptied $(short "$from") is left in place because this terminal is in it."
     return 1
   fi
@@ -455,8 +863,9 @@ move_contents() { # move_contents FROM TO
     say "Removed the emptied $(short "$from")."
     return 0
   fi
+  warn "The original folder could not be removed or received new files; it is kept as $(short "$from")."
   return 1
-}
+)
 
 # Sets WANTED and TARGET for the folder to use, without creating it.
 choose_target() {
@@ -487,16 +896,67 @@ disk_of() {
   stat -f %d "$path" 2>/dev/null
 }
 
+# File migration is separately journalled so an interrupted or partial --move can be resumed.
+finish_set() { # finish_set ORIGINAL ACL
+  local original="$1" acl="$2" phase="" original_id=""
+  require_safe_state
+  phase=$(state_value phase)
+  original_id=$(state_value original_id)
+  if [ "$MOVE" -eq 1 ]; then
+    if [ -z "$original" ] || [ ! -d "$original" ] || [ -L "$original" ]; then
+      warn "The recorded original folder is unavailable. No files were moved; inspect the recovery note."
+      return 1
+    fi
+    write_state "$TARGET" "$original" "$acl" move-pending "$original_id" || { warn "Could not record the move; no files were moved."; return 1; }
+    if ! move_contents "$original" "$TARGET"; then
+      write_state "$TARGET" "$original" "$acl" move-incomplete "$original_id" || warn "Could not update the recovery note; the earlier note is kept."
+      warn "The folder link is set, but the file move is incomplete. The remaining original and recovery note are kept."
+      warn "Resolve any name collisions, then repeat 'set' with the same folder and --move, or run '$PROGRAM restore'."
+      return 1
+    fi
+    original=""
+    original_id=""
+  elif [ "$phase" = "move-pending" ] || [ "$phase" = "move-incomplete" ]; then
+    warn "The sharing service restarted; an earlier requested file move is still incomplete."
+    warn "Repeat 'set' with the same folder and --move to resume, or run '$PROGRAM restore'."
+    return 1
+  fi
+  write_state "$TARGET" "$original" "$acl" ready "$original_id" || { warn "Could not finish the recovery note. The folder change is in place; run '$PROGRAM status'."; return 1; }
+  say ""
+  say "Done. Send yourself a file by AirDrop to check that it arrives in $(short "$TARGET")."
+  if [ "$MOVE" -eq 0 ] && [ -n "$original" ] && [ -d "$original" ]; then
+    say "Your earlier downloads are in $(short "$original")."
+    if [ -n "$SELF_ID" ] && [ "$(id_of "$original/$(basename "$0")")" = "$SELF_ID" ]; then
+      say "This script is in there now as well."
+    fi
+  fi
+  say "The Finder sidebar and the Dock may still show the earlier folder: drag the new one there."
+  say "To undo: $PROGRAM restore"
+}
+
 cmd_set() {
   local kind="" original="" kept="" leftover="" acl=0 old_link="" old_acl="" home_real=""
+  local before_state="" before_id="" target_id="" phase="" resume=0 rename_status=0
+  require_safe_state
+  before_state=$(state_signature) || die "cannot read the recovery note. Nothing changed."
   kind=$(downloads_kind)
+  before_id=$(id_of "$DOWNLOADS") || before_id=""
+  if [ -d "$TARGET" ]; then target_id=$(id_of "$TARGET") || return 1; fi
+  kept=$(state_value original)
+  phase=$(state_value phase)
+  if [ "$phase" = "restore-pending" ] || [ "$phase" = "restore-cleanup" ]; then
+    die "an earlier restore is incomplete. Run '$PROGRAM restore' before setting a folder."
+  fi
   if [ "$kind" = "other" ]; then
     die "$(short "$DOWNLOADS") is neither a folder nor a link. Nothing changed."
   fi
   if [ "$MOVE" -eq 1 ] && [ "$kind" != "folder" ]; then
-    die "--move brings over what an ordinary Downloads folder holds, and $(short "$DOWNLOADS") is not one now. Leave --move out."
+    if [ "$kind" = "link" ] && [ "$(state_value target)" = "$TARGET" ] && [ "$TARGET" -ef "$DOWNLOADS" ] && [ -n "$kept" ] && [ -d "$kept" ]; then
+      resume=1
+    else
+      die "--move needs an ordinary Downloads folder or a recorded original for this same destination. Leave --move out."
+    fi
   fi
-  kept=$(state_value original)
   if [ "$kind" != "link" ] && [ -n "$kept" ] && [ -d "$kept" ]; then
     if ! holds_nothing "$kept"; then
       warn "An earlier change kept your original folder as $(short "$kept"), and $(short "$DOWNLOADS")"
@@ -514,14 +974,32 @@ cmd_set() {
       return 0
     fi
     say "$(short "$DOWNLOADS") already leads to $(short "$TARGET")."
-    if sharing_is_current; then
-      say "AirDrop saves there."
-    elif [ "$DRY_RUN" -eq 1 ]; then
-      say "Would restart the sharing service: it has been running since before the link was made."
-    else
-      restart_sharing
+    if [ "$MOVE" -eq 0 ] && { [ -z "$phase" ] || [ "$phase" = "ready" ]; } && sharing_is_current; then
+      say "The sharing process is current. Check AirDrop delivery with a real transfer."
+      return 0
     fi
-    return 0
+    if [ "$DRY_RUN" -eq 1 ]; then
+      say "Would verify a restart of the sharing service."
+      if [ "$resume" -eq 1 ]; then say "Would then resume the move from $(short "$kept")."; fi
+      return 0
+    fi
+    if [ "$resume" -eq 1 ] && ! confirm "Restart the sharing service and resume the file move?"; then return 1; fi
+    acquire_lock || return 1
+    require_safe_state
+    if [ "$(state_signature)" != "$before_state" ] || [ "$(id_of "$DOWNLOADS")" != "$before_id" ] || [ "$(id_of "$TARGET")" != "$target_id" ]; then
+      die "Downloads, the target or the recovery note changed while waiting. Nothing changed; run it again."
+    fi
+    acl=$(state_value acl)
+    if [ "$MOVE" -eq 1 ]; then phase=move-pending
+    elif [ "$phase" != "move-pending" ] && [ "$phase" != "move-incomplete" ]; then phase=set-pending; fi
+    write_state "$TARGET" "$kept" "${acl:-0}" "$phase" || die "could not write the recovery note. Nothing changed."
+    if ! restart_sharing; then restart_failure_help; return 1; fi
+    require_safe_state
+    if [ ! -L "$DOWNLOADS" ] || [ "$(id_of "$DOWNLOADS")" != "$before_id" ] || [ "$(id_of "$TARGET")" != "$target_id" ]; then
+      die "Downloads or the target changed during the restart. No files were moved; the recovery note is kept."
+    fi
+    finish_set "$kept" "${acl:-0}"
+    return $?
   fi
 
   # What cannot work.
@@ -603,8 +1081,13 @@ cmd_set() {
     say "Nothing changed."
     return 1
   fi
-  if [ "$(downloads_kind)" != "$kind" ]; then
-    die "$(short "$DOWNLOADS") changed while this was waiting. Nothing changed; run it again."
+  acquire_lock || return 1
+  require_safe_state
+  if [ "$(downloads_kind)" != "$kind" ] || [ "$(id_of "$DOWNLOADS")" != "$before_id" ] || [ "$(state_signature)" != "$before_state" ]; then
+    die "Downloads or the recovery note changed while this was waiting. Nothing changed; run it again."
+  fi
+  if [ -n "$target_id" ] && [ "$(id_of "$TARGET")" != "$target_id" ]; then
+    die "the target folder changed while this was waiting. Nothing changed; run it again."
   fi
   if [ -n "$leftover" ]; then
     remove_if_empty "$leftover" || warn "Could not remove the empty $(short "$leftover"); it is left where it is."
@@ -617,89 +1100,137 @@ cmd_set() {
       die "$(short "$TARGET") cannot be used: Downloads changed meanwhile, or the folder lies inside it. Your Downloads folder is unchanged."
     fi
   fi
+  target_id=$(id_of "$TARGET") || die "cannot identify the target folder. Downloads is unchanged."
+  phase=set-pending
+  if [ "$MOVE" -eq 1 ]; then phase=move-pending; fi
 
   if [ "$kind" = "folder" ]; then
     if has_stock_acl "$DOWNLOADS"; then
       acl=1
     fi
     # The note comes first: if anything stops between the next two steps, restore finds the folder.
-    if ! write_state "$TARGET" "$original" "$acl"; then
+    if ! write_state "$TARGET" "$original" "$acl" "$phase" "$before_id"; then
       die "could not write $(short "$STATE_FILE"), which restore needs. Your Downloads folder is unchanged."
     fi
     if [ "$acl" -eq 1 ]; then
-      chmod -a "$STOCK_ACL" "$DOWNLOADS" 2>/dev/null
+      chmod -a "$STOCK_ACL" "$DOWNLOADS" 2>/dev/null || die "could not change the Downloads protection. Recovery notes are kept."
     fi
-    if ! rename_exact "$DOWNLOADS" "$original"; then
-      if [ "$acl" -eq 1 ]; then
-        protect "$DOWNLOADS"
+    rename_exact "$DOWNLOADS" "$original"
+    rename_status=$?
+    if [ "$rename_status" -ne 0 ]; then
+      if [ "$rename_status" -eq 2 ] && [ -n "${RENAME_RECOVERY_PATH:-}" ]; then
+        original="$RENAME_RECOVERY_PATH"
+        write_state "$TARGET" "$original" "$acl" "$phase" "$before_id" || warn "Could not update the recovery note; the displaced folder is $(short "$original")."
       fi
-      forget_state
-      warn ""
-      warn "macOS did not let this program rename the Downloads folder. It is unchanged."
-      warn "Allow your terminal app under System Settings > Privacy & Security > Files and Folders"
-      warn "(or Full Disk Access), then run this again."
-      exit 1
+      if [ "$acl" -eq 1 ] && [ "$(id_of "$DOWNLOADS")" = "$before_id" ]; then protect "$DOWNLOADS" || warn "Could not restore Downloads protection."; fi
+      warn "Could not safely rename Downloads. The recovery note is kept; no file migration was started."
+      warn "Expected original location: $(short "$original"). Inspect '$PROGRAM status', then run '$PROGRAM restore'."
+      return 1
     fi
     if ! place_link; then
-      if clear_empty_downloads && rename_exact "$original" "$DOWNLOADS"; then
+      rename_status=1
+      if clear_empty_downloads; then
+        rename_exact "$original" "$DOWNLOADS"
+        rename_status=$?
+      fi
+      if [ "$rename_status" -eq 0 ]; then
         if [ "$acl" -eq 1 ]; then
-          protect "$DOWNLOADS"
+          protect "$DOWNLOADS" || die "the folder is back, but its protection could not be restored. Run '$PROGRAM restore'."
         fi
         forget_state
         die "could not create the link. Your Downloads folder is back as it was."
+      fi
+      if [ "$rename_status" -eq 2 ] && [ -n "${RENAME_RECOVERY_PATH:-}" ]; then
+        original="$RENAME_RECOVERY_PATH"
+        write_state "$TARGET" "$original" "$acl" "$phase" "$before_id" || warn "Could not update the recovery note; the original is at $(short "$original")."
       fi
       die "could not create the link, and your Downloads folder is now $(short "$original"). Run '$PROGRAM restore' to put it back."
     fi
   elif [ "$kind" = "link" ]; then
     old_acl=$(state_value acl)
     old_link=$(readlink "$DOWNLOADS")
-    rm -f "$DOWNLOADS"
+    write_state "$TARGET" "$kept" "${old_acl:-0}" "$phase" || die "could not write the recovery note. The link is unchanged."
+    rm -f "$DOWNLOADS" || die "could not remove the old link. The recovery note is kept."
     if ! place_link; then
       if [ ! -e "$DOWNLOADS" ] && [ ! -L "$DOWNLOADS" ]; then
         ln -s "$old_link" "$DOWNLOADS" 2>/dev/null
       fi
       if [ -L "$DOWNLOADS" ] && [ "$(readlink "$DOWNLOADS")" = "$old_link" ]; then
+        write_state "$old_link" "$kept" "${old_acl:-0}" set-pending || warn "Could not update the recovery note."
         die "could not point the link at the new folder. It leads where it led before."
       fi
       die "could not point the link at the new folder, and something else stands at $(short "$DOWNLOADS") now. The link led to $(short "$old_link"). Run '$PROGRAM status' to see what is there."
     fi
-    write_state "$TARGET" "$kept" "${old_acl:-0}" || warn "Could not write $(short "$STATE_FILE")."
     original="$kept"
+    acl="${old_acl:-0}"
   else
+    write_state "$TARGET" "" 0 "$phase" || die "could not write the recovery note. Downloads is unchanged."
     place_link || die "could not create the link at $(short "$DOWNLOADS")."
-    write_state "$TARGET" "" 0 || warn "Could not write $(short "$STATE_FILE")."
   fi
   say "$(short "$DOWNLOADS") now leads to $(short "$TARGET")."
 
-  # The sharing service first: AirDrop looks the folder up when it starts, so from here on a
-  # received file arrives in the new folder, however long the move takes and even if it is cut short.
-  restart_sharing
-
-  if [ "$MOVE" -eq 1 ] && [ -d "$original" ]; then
-    if move_contents "$original" "$TARGET"; then
-      write_state "$TARGET" "" "$acl" || true
-      original=""
-    fi
+  # A failed or unknown restart is a hard barrier: the original and note remain recoverable.
+  before_id=$(id_of "$DOWNLOADS") || return 1
+  if ! restart_sharing; then restart_failure_help; return 1; fi
+  require_safe_state
+  if [ ! -L "$DOWNLOADS" ] || [ "$(id_of "$DOWNLOADS")" != "$before_id" ] || [ "$(readlink "$DOWNLOADS")" != "$TARGET" ] || [ "$(id_of "$TARGET")" != "$target_id" ]; then
+    die "Downloads or the target changed during the restart. No files were moved; the recovery note is kept."
   fi
+  finish_set "$original" "$acl"
+}
 
-  say ""
-  say "Done. Send yourself a file by AirDrop to see it arrive in $(short "$TARGET")."
-  if [ "$MOVE" -eq 0 ] && [ -n "$original" ] && [ -d "$original" ]; then
-    say "Your earlier downloads are in $(short "$original")."
-    if [ -n "$SELF_ID" ] && [ "$(id_of "$original/$(basename "$0")")" = "$SELF_ID" ]; then
-      say "This script is in there now as well."
-    fi
+finish_restore() { # finish_restore TARGET ORIGINAL ACL ORIGINAL_ID
+  local target="$1" original="$2" acl="$3" original_id="$4" restored_id=""
+  [ "$(downloads_kind)" = "folder" ] || { warn "Downloads is not an ordinary folder. Recovery notes are kept."; return 1; }
+  restored_id=$(id_of "$DOWNLOADS") || return 1
+  if [ -n "$original_id" ] && [ "$restored_id" != "$original_id" ]; then
+    warn "Downloads is a different folder from the recorded original. Recovery notes are kept."
+    return 1
   fi
-  say "The Finder sidebar and the Dock may still show the earlier folder: drag the new one there."
-  say "To undo: $PROGRAM restore"
+  if [ "$acl" = "1" ]; then
+    protect "$DOWNLOADS" || { warn "Could not restore the Downloads protection. Recovery notes are kept."; return 1; }
+  fi
+  write_state "$target" "$original" "${acl:-0}" restore-pending "$original_id" || { warn "Could not record the restored folder. Recovery notes are kept."; return 1; }
+  say "$(short "$DOWNLOADS") is an ordinary folder again."
+  if ! restart_sharing; then
+    warn "The folder is restored, but the sharing service restart was not verified. The recovery note is kept."
+    warn "Run '$PROGRAM restore' or '$PROGRAM restart' again to finish."
+    return 1
+  fi
+  if [ "$(downloads_kind)" != "folder" ] || [ "$(id_of "$DOWNLOADS")" != "$restored_id" ]; then
+    warn "Downloads changed during the restart. The recovery note is kept; inspect it before retrying."
+    return 1
+  fi
+  forget_state || { warn "The folder and service are restored, but the recovery note could not be removed."; return 1; }
 }
 
 cmd_restore() {
   local kind="" original="" acl="" target="" swap=0
+  local before_id="" before_state="" original_id="" recorded_original="" rename_status=0 phase=""
+  require_safe_state
+  before_state=$(state_signature) || die "cannot read the recovery note. Nothing changed."
   kind=$(downloads_kind)
+  before_id=$(id_of "$DOWNLOADS") || before_id=""
   original=$(state_value original)
+  recorded_original="$original"
+  original_id=$(state_value original_id)
   acl=$(state_value acl)
+  phase=$(state_value phase)
+  target=$(state_value target)
+  if [ "$phase" = "restore-cleanup" ]; then
+    if [ "$kind" != "folder" ] || [ "$(state_value downloads_id)" != "$before_id" ]; then
+      die "Downloads changed during an interrupted cleanup. Recovery notes are kept; inspect both folders."
+    fi
+  fi
   if [ -n "$original" ] && [ ! -d "$original" ]; then
+    if [ "$phase" != "restore-pending" ]; then
+      if [ "$phase" != "restore-cleanup" ]; then
+        warn "The recorded original $(short "$original") is no longer present."
+        warn "Restore will create or retain an ordinary Downloads folder; files in the target stay there."
+      fi
+      original_id=""
+      recorded_original=""
+    fi
     original=""
   fi
 
@@ -712,21 +1243,41 @@ cmd_restore() {
           say "Would remove the empty $(short "$original") that an earlier change left."
           return 0
         fi
+        acquire_lock || return 1
+        require_safe_state
+        if [ "$(state_signature)" != "$before_state" ] || [ "$(id_of "$DOWNLOADS")" != "$before_id" ]; then
+          die "Downloads or the recovery note changed. Nothing changed; run it again."
+        fi
+        write_state "$target" "$original" "${acl:-0}" restore-cleanup "$original_id" || die "cannot write the recovery note. Nothing changed."
         if remove_if_empty "$original"; then
           say "Removed the empty $(short "$original") that an earlier change left."
           original=""
+          recorded_original=""
+          original_id=""
+          before_state=$(state_signature)
+        else
+          die "could not remove the empty original. Recovery notes are kept."
         fi
       fi
       if [ -z "$original" ]; then
-        say "$(short "$DOWNLOADS") is an ordinary folder. Nothing to restore."
-        if [ "$DRY_RUN" -eq 0 ]; then
-          # A run that was cut short may have taken the folder's protection off without renaming it.
-          if [ "$acl" = "1" ]; then
-            protect "$DOWNLOADS"
-          fi
-          forget_state
+        if [ ! -f "$STATE_FILE" ]; then
+          say "$(short "$DOWNLOADS") is an ordinary folder. Nothing to restore."
+          return 0
         fi
-        return 0
+        if [ "$DRY_RUN" -eq 1 ]; then
+          say "Would finish the saved restore and verify the sharing service restart."
+          return 0
+        fi
+        acquire_lock || return 1
+        require_safe_state
+        if [ "$(state_signature)" != "$before_state" ] || [ "$(id_of "$DOWNLOADS")" != "$before_id" ]; then
+          die "Downloads or the recovery note changed. Nothing changed; run it again."
+        fi
+        # A folder supplied by macOS or by the user after the original was fully moved is
+        # retained. An interrupted restore with a recorded original must match its identity.
+        if [ "$phase" != "restore-pending" ] && [ -z "$recorded_original" ]; then original_id=""; fi
+        finish_restore "$target" "$recorded_original" "${acl:-0}" "$original_id"
+        return $?
       fi
       if ! holds_nothing "$DOWNLOADS"; then
         warn "$(short "$DOWNLOADS") is an ordinary folder again and holds files (or cannot be read), and your"
@@ -769,18 +1320,31 @@ cmd_restore() {
     say "Nothing changed."
     return 1
   fi
-  if [ "$(downloads_kind)" != "$kind" ]; then
-    die "$(short "$DOWNLOADS") changed while this was waiting. Nothing changed; run it again."
+  acquire_lock || return 1
+  require_safe_state
+  if [ "$(downloads_kind)" != "$kind" ] || [ "$(id_of "$DOWNLOADS")" != "$before_id" ] || [ "$(state_signature)" != "$before_state" ]; then
+    die "Downloads or the recovery note changed while this was waiting. Nothing changed; run it again."
   fi
+  if [ -n "$original" ] && [ -z "$original_id" ]; then original_id=$(id_of "$original") || return 1; fi
+  write_state "$target" "$original" "${acl:-0}" restore-pending "$original_id" || die "could not write the recovery note. Nothing changed."
 
   if [ "$kind" = "link" ]; then
-    rm -f "$DOWNLOADS"
+    rm -f "$DOWNLOADS" || die "could not remove the link. Recovery notes are kept."
     if [ -L "$DOWNLOADS" ]; then
       die "could not remove the link. Nothing changed."
     fi
   fi
   if [ -n "$original" ]; then
-    if ! { clear_empty_downloads && rename_exact "$original" "$DOWNLOADS"; }; then
+    rename_status=1
+    if clear_empty_downloads; then
+      rename_exact "$original" "$DOWNLOADS"
+      rename_status=$?
+    fi
+    if [ "$rename_status" -ne 0 ]; then
+      if [ "$rename_status" -eq 2 ] && [ -n "${RENAME_RECOVERY_PATH:-}" ]; then
+        original="$RENAME_RECOVERY_PATH"
+        write_state "$target" "$original" "${acl:-0}" restore-pending "$original_id" || warn "Could not update the recovery note; the original is at $(short "$original")."
+      fi
       if [ "$kind" = "link" ] && [ ! -e "$DOWNLOADS" ] && [ ! -L "$DOWNLOADS" ]; then
         ln -s "$target" "$DOWNLOADS" 2>/dev/null
       fi
@@ -800,12 +1364,7 @@ cmd_restore() {
       die "could not create $(short "$DOWNLOADS"). Run '$PROGRAM status' to see what stands there now."
     fi
   fi
-  if [ "$acl" = "1" ]; then
-    protect "$DOWNLOADS"
-  fi
-  forget_state
-  say "$(short "$DOWNLOADS") is an ordinary folder again."
-  restart_sharing
+  finish_restore "$target" "$original" "${acl:-0}" "$original_id" || return 1
   if [ "$kind" = "link" ]; then
     say ""
     say "Files that arrived in the meantime are still in $(short "$target")."
@@ -813,31 +1372,38 @@ cmd_restore() {
   if [ "$swap" -eq 0 ] && [ -z "$original" ] && [ -d "$HOME/Downloads (original)" ]; then
     say "There is a folder $(short "$HOME/Downloads (original)"); if it holds earlier downloads, move them back yourself."
   fi
+  return 0
 }
 
 cmd_status() {
-  local kind="" target="" original="" trouble=0
+  local kind="" target="" original="" trouble=0 phase=""
+  require_safe_state
   kind=$(downloads_kind)
   original=$(state_value original)
+  phase=$(state_value phase)
   if [ -n "$original" ] && [ ! -d "$original" ]; then
     original=""
   fi
   case "$kind" in
     folder)
-      say "AirDrop and downloads are saved in $(short "$DOWNLOADS"), the standard folder."
+      say "$(short "$DOWNLOADS") is the standard, ordinary Downloads folder."
       ;;
     link)
       target=$(readlink "$DOWNLOADS")
-      say "AirDrop and downloads are saved in $(short "$target")."
+      say "Downloads points to $(short "$target")."
       say "  $(short "$DOWNLOADS") is a link to that folder."
       if [ ! -d "$DOWNLOADS/" ]; then
         say "  Problem: that folder is missing, so there is nowhere to save. Create it, or run: $PROGRAM restore"
         trouble=1
+      elif [ -n "$phase" ] && [ "$phase" != "ready" ]; then
+        say "  Problem: the saved operation is incomplete ($phase)."
+        say "  Run: $PROGRAM restart, or $PROGRAM restore. Resume a requested move with set FOLDER --move."
+        trouble=1
       elif sharing_is_current; then
-        say "  The sharing service started after the link was made: AirDrop saves there."
+        say "  The sharing process started after the link was made. Check AirDrop delivery with a real transfer."
       else
-        say "  Problem: the sharing service has been running since before the link was made, so AirDrop"
-        say "  may still save to the earlier folder. Run: $PROGRAM restart"
+        say "  Problem: a current sharing process could not be verified (absent, stale or unreadable)."
+        say "  AirDrop delivery is unverified. Run: $PROGRAM restart"
         trouble=1
       fi
       if [ -n "$original" ]; then
@@ -852,9 +1418,10 @@ cmd_status() {
       trouble=1
       ;;
   esac
-  if [ "$kind" != "link" ] && [ -n "$original" ]; then
-    say "  Problem: an earlier change kept your original folder as $(short "$original"), and"
-    say "  $(short "$DOWNLOADS") is not the link any more. Run: $PROGRAM restore"
+  if [ "$kind" != "link" ] && [ -f "$STATE_FILE" ]; then
+    say "  Problem: a saved change or restore is incomplete; Downloads is no longer its link."
+    if [ -n "$original" ]; then say "  The kept original is $(short "$original")."; fi
+    say "  Run: $PROGRAM restore"
     trouble=1
   fi
   if folder_action_on_downloads; then
@@ -968,7 +1535,7 @@ main() {
       if [ "$command" = "status" ]; then
         cmd_status
       else
-        restart_sharing
+        cmd_restart
       fi
       ;;
     *) die "unknown command $command (see $PROGRAM --help)" ;;
