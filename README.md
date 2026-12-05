@@ -1,9 +1,5 @@
 # airdrop-folder
 
-**0.1.2-rc1 candidate:** restart verification and recoverable file migration. This candidate has
-passed portable fault-injection tests; its macOS validation is still pending. See
-[candidate notes and release checks](docs/CANDIDATE-0.1.2.md).
-
 **Choose the folder AirDrop saves into on your Mac.**
 
 **English** · [한국어](README.ko.md)
@@ -82,7 +78,9 @@ A few things follow from that:
 1. Renames `~/Downloads` to `~/Downloads (original)`. Its files stay in it.
 2. Makes `~/Downloads` a symbolic link to the folder you chose.
 3. Restarts your account's `sharingd` and verifies its PID/start-time replacement. AirDrop and
-   Handoff may pause. A missing, stale or unreadable process is not reported as success.
+   Handoff may pause. A missing, stale or unreadable process is not reported as success. When the
+   service itself started less than about ten seconds ago, the script first waits those seconds:
+   macOS holds back a service that is stopped that soon.
 4. Only after a verified restart, with `--move`: moves what `Downloads (original)` holds into the
    new folder. A failed restart leaves those files and the recovery note in place and returns 1.
 
@@ -105,7 +103,7 @@ can leave a partial destination; inspect both copies before resolving that colli
 
 One cooperating operation runs at a time. Catchable interruptions retain recovery notes and release
 the operation lock. Recovery after a machine crash or `SIGKILL`, shell race limits and cross-volume
-copy limitations are described in the candidate notes. A verified process restart is not proof that
+copy limitations are described in the [0.1.2 notes](docs/NOTES-0.1.2.md). A verified process restart is not proof that
 an AirDrop transfer was received; test an actual transfer before relying on the chosen folder.
 
 ## Why this works, and why a link alone often seems not to
@@ -141,8 +139,10 @@ folder.
 
 ## What has been checked
 
-The table and macOS observations below describe the upstream version. They have not been rerun for
-0.1.2-rc1. The candidate's verified results and remaining macOS gates are listed in the candidate notes.
+The AirDrop transfer in the table was made with 0.1.0. For 0.1.2 the same Mac ran the whole test
+suite, real restarts of the sharing service, and `restore` followed by `set icloud` on its real
+account; no AirDrop file was sent again. What was and was not checked for 0.1.2 is listed in the
+[0.1.2 notes](docs/NOTES-0.1.2.md).
 
 | macOS | Mac | Folder | Result |
 | --- | --- | --- | --- |
@@ -180,8 +180,9 @@ temporary-home filesystem/ACL suite, which still uses `AIRDROP_FOLDER_SKIP_RESTA
 filesystem layer. On other systems that macOS-only layer is explicitly skipped.
 
 Individual suites: `bash tests/restart.sh`, `bash tests/move.sh`, `bash tests/recovery.sh`.
-The proposed GitHub workflow also includes a real macOS folder/service smoke test. That workflow has
-not been run for this candidate, and it cannot validate actual AirDrop delivery.
+The GitHub workflow runs the same suites on a macOS machine and then sets and restores that
+machine's real Downloads folder, with real restarts of its sharing service. It cannot receive an
+AirDrop.
 
 ## License
 

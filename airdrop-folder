@@ -17,7 +17,7 @@ set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 
-VERSION="0.1.2-rc1"
+VERSION="0.1.2"
 PROGRAM="airdrop-folder"
 DOWNLOADS="$HOME/Downloads"
 ICLOUD_DRIVE="$HOME/Library/Mobile Documents/com~apple~CloudDocs"

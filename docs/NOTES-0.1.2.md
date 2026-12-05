@@ -1,16 +1,14 @@
-# 0.1.2-rc1 candidate notes
+# 0.1.2 notes
 
-Base: [67fe04a176f29cd1d11ad371b3f05c991d20c977](https://github.com/hyungchulc/airdrop-folder/commit/67fe04a176f29cd1d11ad371b3f05c991d20c977).
-The default branch was checked and matched this commit during local preparation. The candidate
-was first delivered as a patch without remote changes and is now proposed in a pull request.
-The validation results below describe that local preparation; check the PR for subsequent CI results.
-
-This is an unreleased candidate. The script reports `airdrop-folder 0.1.2-rc1`.
+What changed from 0.1.1 ([67fe04a](https://github.com/hyungchulc/airdrop-folder/commit/67fe04a176f29cd1d11ad371b3f05c991d20c977)),
+what the tests cover, and what was and was not checked on a Mac before the release. The work
+came in as [pull request 1](https://github.com/hyungchulc/airdrop-folder/pull/1), prepared on
+Linux with stand-ins for the process tools and then validated on macOS.
 
 ## Restart contract
 
 The old function always ended by printing success. Its callers also discarded failures. This
-candidate makes the function and every command caller propagate nonzero status explicitly.
+version makes the function and every command caller propagate nonzero status explicitly.
 
 The new function:
 
@@ -23,6 +21,12 @@ The new function:
 5. Requires the same replacement set in two observations 0.25 seconds apart.
 6. Rejects missing, stale, changing or unreadable results, with a 10-second polling budget and
    a 40-poll limit. It checks the deadline again after inspection work and before success.
+
+Before any of that, a sharingd that started less than about ten seconds ago is left to reach
+that age. launchd holds back a service that exits within its first 10 seconds (the "minimum
+runtime" that `launchctl print` shows for it), and longer each time. On macOS 27.3 a sharingd
+stopped one second after its start stayed away for 21 seconds, past the budget above. This
+shows when two changes follow each other at once, such as `set` and then `restore`.
 
 SharingXPCHelper is optional: its failure produces a warning and sharingd must still pass the
 full verification. There is no force-kill fallback and no sudo.
@@ -79,90 +83,64 @@ directory. Do not delete the state file or original folder as a lock-recovery st
 - Refuse to delete an unrecognized stray link; temporary links are identified by inode.
 - Preserve the actual observed recovery path when a rename is nested by a competing directory.
 
-Cross-filesystem mv is a copy followed by deletion, not a transaction. The candidate does not
+Cross-filesystem mv is a copy followed by deletion, not a transaction. The script does not
 hash every copied file, undo already-moved items, delete partial copies automatically, or
 promise preservation under malicious concurrent filesystem modification. State writes use
 unique temporary files and rename, but there is no fsync-based power-loss guarantee.
 
-## Reproducible automated validation
-
-Run from the candidate directory:
+## Automated tests
 
 ```bash
 /bin/bash tests/run.sh
 ```
 
-The runner invokes these first:
-
-| Suite | What runs | Verified result in the preparation environment |
+| Suite | What runs | Checks |
 | --- | --- | --- |
-| tests/restart.sh | Real restart/status functions with mocked process commands | 44 assertions passed |
-| tests/move.sh | Actual temporary files plus deterministic filesystem failures | 25 cases passed |
-| tests/recovery.sh | Real main/commands/state with mocked service/platform boundary | 118 assertions passed |
+| tests/restart.sh | The restart and status functions, with stand-ins for the process tools | 46 |
+| tests/move.sh | Real temporary files plus injected filesystem failures | 25 |
+| tests/recovery.sh | The commands and the recovery note, with a stand-in for the service | 118 |
+| the rest of tests/run.sh | Made-up home folders on a real macOS filesystem, access-control entry included (macOS only) | 164 |
 
-Total: 187 passing checks. Preparation used Linux x86_64 and GNU Bash 5.2.37. The Linux
-adapters explicitly map BSD stat and mv behavior needed by the tests; they do not verify the
-actual macOS implementations. The legacy filesystem/ACL part of tests/run.sh is explicitly
-skipped on Linux. It is still run by /bin/bash on macOS.
+On Linux the first three run, with adapters for BSD `stat` and `mv -h`; they say nothing about
+the macOS tools themselves. The GitHub workflow runs everything on a macOS machine with the
+system's bash 3.2, lints every script, and then sets and restores that machine's real Downloads
+folder with real restarts of its sharing service.
 
-Syntax checks and git diff whitespace checks pass. ShellCheck was not installed in the
-preparation environment; the proposed CI lint step covers every shell test. No PR CI run
-was part of these local results; consult the PR checks for subsequent workflow outcomes.
-
-To reproduce old-version failures without executing its main command on your home:
+To see the two restart faults of 0.1.1 (a success message after a failed signal and a failed
+probe, and after the old process kept running), run the restart suite against that version:
 
 ```bash
 git show 67fe04a176f29cd1d11ad371b3f05c991d20c977:airdrop-folder > /tmp/airdrop-folder-0.1.1-reference
 bash tests/restart.sh /tmp/airdrop-folder-0.1.1-reference
-AIRDROP_FOLDER_TEST_TOOL=/tmp/airdrop-folder-0.1.1-reference bash tests/move.sh
-AIRDROP_FOLDER_TEST_TOOL=/tmp/airdrop-folder-0.1.1-reference bash tests/recovery.sh
 ```
 
-These commands are expected to fail against 0.1.1. The first two reported restart bugs
-produce exit 0 plus success text in that reference version; the candidate rejects both.
-Assertion failures in the broader suites also reflect new intended behavior and are not
-a count of independent upstream defects.
+## Checked on a Mac before the release
 
-## macOS release gates not completed here
+macOS 27.3, Apple silicon, a logged-in account, 2026-12-06:
 
-1. Run the full suite with /bin/bash on the target macOS version, including ACL checks.
-2. Confirm real pgrep, ps UID/lstart/state/comm, BSD date and mv -n -h behavior.
-3. In a logged-in account, capture old sharingd PID/start, set an ordinary local destination,
-   verify the new identities, run status and restore, then verify Downloads and its ACL.
-4. Send a uniquely named real AirDrop file before and after set/restore, and verify its full
-   contents at the intended destination. Check Handoff recovery too.
-5. Test iCloud Drive with downloaded and cloud-only files; exercise TCC denials.
-6. Test APFS and an external volume, same-name collisions and fresh arrivals during --move.
-   Verify ACLs, extended attributes and resource forks where applicable.
-7. Interrupt a copy, fill a disposable destination volume, and disconnect a disposable
-   external volume. Confirm nonzero status and inspect both source and partial target.
-8. Exercise launchd delay/no-relaunch, actual permission failures, Finder recreating
-   Downloads, and interruption during restore. Use disposable files and an isolated account.
+- `/bin/bash tests/run.sh` in full: 353 checks passed.
+- The tools the script relies on behave as it expects: `pgrep` ends with 1 for no match, `ps`
+  with 1 and no output for a missing PID, `ps -o uid=,lstart=,state=,comm=` and BSD `date -j -f`
+  give a start time, `stat -f %B` gives a link's own creation time, `mv -n -h` neither follows
+  nor replaces a link to a folder, and `mv -n` ends with 0 when it skipped a taken name.
+- `restart` on the real account: sharingd was replaced (new PID, later start time), and its own
+  log line about the Downloads directory appears at each start.
+- In a made-up home folder with real restarts: `set --move` with one name taken (the item stays,
+  exit 1, note `move-incomplete`), the resumed move after the collision was cleared, `status`,
+  `restore` (files back, access-control entry back, note gone), and a second set and restore.
+- On the real account, whose Downloads was already a link to iCloud Drive > Downloads:
+  `restore`, `set icloud`, and `set icloud --move` to clear the empty kept folder. Afterwards
+  the link, the folder it leads to and that folder's entry count were as before.
 
-A headless CI runner may not launch sharingd. That must remain a failed/unverified restart;
-it must not be converted back into success to make CI green.
+## Not checked
 
-## Apply and revert the patch locally
-
-Use a clean worktree at the pinned commit and place the downloaded patch outside it:
-
-```bash
-git worktree add --detach ../airdrop-folder-0.1.2-rc1-check 67fe04a176f29cd1d11ad371b3f05c991d20c977
-cd ../airdrop-folder-0.1.2-rc1-check
-git apply --check /absolute/path/airdrop-folder-0.1.2-rc1.patch
-git apply /absolute/path/airdrop-folder-0.1.2-rc1.patch
-/bin/bash tests/run.sh
-```
-
-To undo code changes only, after reviewing any subsequent edits:
-
-```bash
-git apply --reverse --check /absolute/path/airdrop-folder-0.1.2-rc1.patch
-git apply --reverse /absolute/path/airdrop-folder-0.1.2-rc1.patch
-```
-
-Reversing the code patch does not restore a real Downloads folder. If the candidate has been
-used on your Mac, complete its restore command first and verify that recovery notes are gone.
+- No AirDrop file was sent before or after these runs, so delivery with 0.1.2 and Handoff
+  recovery are not observed. The one observed transfer is the 0.1.0 one in the README.
+- iCloud files that are only in the cloud, and a refusal by macOS privacy protection (TCC).
+- A folder on an external volume: copies across disks, a full or disconnected disk, an
+  interrupted copy, extended attributes and resource forks, files arriving during `--move`.
+- sharingd never coming back, Finder recreating Downloads at the wrong moment, and an
+  interruption during `restore`, other than through the stand-ins in the tests.
 
 ## Primary references
 
